@@ -46,9 +46,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialized, onSuccess }) =>
     <div className="min-h-screen flex flex-col items-center justify-center px-6 py-12 bg-[var(--aw-bg)]">
       <div className="w-full max-w-[420px]">
         <div className="mb-8">
-          <p className="text-[13px] font-medium text-[var(--aw-ink-secondary)] mb-2">
-            WorkBuddy Console
-          </p>
           <h1 className="aw-display text-[32px] font-semibold leading-tight text-[var(--aw-ink)]">
             {!initialized
               ? "创建首个管理员"
@@ -56,13 +53,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialized, onSuccess }) =>
                 ? "登录控制台"
                 : "受邀注册"}
           </h1>
-          <p className="mt-2 text-[15px] leading-relaxed text-[var(--aw-ink-secondary)]">
-            {!initialized
-              ? "首次启动需要初始化超级管理员账号，用于后续签发邀请码。"
-              : mode === "login"
-                ? "管理名下多个 WorkBuddy 账号的自动签到、派猫猫旅行与过期提醒。"
-                : "输入管理员签发的邀请码，创建你的独立托管空间。"}
-          </p>
         </div>
 
         {initialized && (
