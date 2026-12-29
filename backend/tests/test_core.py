@@ -291,6 +291,16 @@ async def _async_test_webhook_multiline_and_5xx(tmp_path: Path):
         wecom_res = push_send("标题", "正文", {"wecom": {"enabled": True, "webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k"}}, ["wecom"], client=err_cli)
     assert wecom_res[0]["status"] == "failed"
 
+    # 1c. 飞书加签应写入 body 顶层 timestamp/sign，而非 URL query
+    fs_url, fs_payload = _build_request(
+        "feishu",
+        {"webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/abc", "secret": "my-secret"},
+        "标题",
+        "正文",
+    )
+    assert fs_url == "https://open.feishu.cn/open-apis/bot/v2/hook/abc"
+    assert "timestamp" in fs_payload and "sign" in fs_payload
+
     # 2. RT 刷新遇到 502 不应误判为 auth_expired
     cfg = _make_settings(tmp_path)
     init_db(cfg.db_path)

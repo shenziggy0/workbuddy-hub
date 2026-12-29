@@ -24,52 +24,49 @@ CHANNEL_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
-def _sign_dingtalk_feishu(webhook: str, secret: str | None, kind: str) -> str:
+def _sign_dingtalk(webhook: str, secret: str | None) -> str:
     if not secret:
         return webhook
-    timestamp = str(round(time.time() * 1000)) if kind == "dingtalk" else str(int(time.time()))
+    timestamp = str(round(time.time() * 1000))
     string_to_sign = f"{timestamp}\n{secret}"
     hmac_code = hmac.new(
         secret.encode("utf-8"), string_to_sign.encode("utf-8"), digestmod=hashlib.sha256
     ).digest()
-    if kind == "dingtalk":
-        sign = urllib.parse.quote_plus(base64.b64encode(hmac_code))
-    else:
-        sign = base64.b64encode(hmac_code).decode("utf-8")
+    sign = urllib.parse.quote_plus(base64.b64encode(hmac_code))
     sep = "&" if "?" in webhook else "?"
     return f"{webhook}{sep}sign={sign}&timestamp={timestamp}"
 
 
-def _sign_wecom(webhook: str, secret: str | None) -> str:
-    if not secret:
-        return webhook
+def _feishu_sign(secret: str) -> tuple[str, str]:
+    """飞书自定义机器人官方加签：key = '{timestamp}\\n{secret}', msg = b''，写入 body 顶层。"""
     timestamp = str(int(time.time()))
-    string_to_sign = f"{timestamp}\n{secret}"
-    hmac_code = hmac.new(
-        secret.encode("utf-8"), string_to_sign.encode("utf-8"), digestmod=hashlib.sha256
-    ).digest()
+    string_to_sign = f"{timestamp}\n{secret}".encode("utf-8")
+    hmac_code = hmac.new(string_to_sign, b"", digestmod=hashlib.sha256).digest()
     sign = base64.b64encode(hmac_code).decode("utf-8")
-    sep = "&" if "?" in webhook else "?"
-    return f"{webhook}{sep}sign={sign}&timestamp={timestamp}"
+    return timestamp, sign
 
 
 def _build_request(channel: str, cfg: dict[str, Any], title: str, content: str) -> tuple[str, dict[str, Any]]:
     if channel == "dingtalk":
-        url = _sign_dingtalk_feishu(cfg["webhook"], cfg.get("secret"), "dingtalk")
+        url = _sign_dingtalk(cfg["webhook"], cfg.get("secret"))
         return url, {"msgtype": "markdown", "markdown": {"title": title, "text": content}}
     if channel == "feishu":
-        url = _sign_dingtalk_feishu(cfg["webhook"], cfg.get("secret"), "feishu")
-        return url, {
+        payload: dict[str, Any] = {
             "msg_type": "interactive",
             "card": {
                 "header": {"title": {"tag": "plain_text", "content": title}},
                 "elements": [{"tag": "markdown", "content": content}],
             },
         }
+        secret = (cfg.get("secret") or "").strip()
+        if secret:
+            ts, sign = _feishu_sign(secret)
+            payload["timestamp"] = ts
+            payload["sign"] = sign
+        return cfg["webhook"], payload
     if channel == "wecom":
-        url = _sign_wecom(cfg["webhook"], cfg.get("secret"))
         md_text = f"### {title}\n{content}" if title else content
-        return url, {"msgtype": "markdown", "markdown": {"content": md_text}}
+        return cfg["webhook"], {"msgtype": "markdown", "markdown": {"content": md_text}}
     if channel == "telegram":
         url = f"https://api.telegram.org/bot{cfg['bot_token']}/sendMessage"
         return url, {"chat_id": cfg["chat_id"], "text": f"{title}\n\n{content}"}
@@ -179,7 +176,7 @@ def push_send(
                         if isinstance(rdata, dict):
                             if "errcode" in rdata and rdata["errcode"] != 0:
                                 ok = False
-                            elif ch == "feishu" and rdata.get("code", 0) != 0:
+                            elif ch == "feishu" and (rdata.get("code", 0) != 0 or rdata.get("StatusCode", 0) != 0):
                                 ok = False
                             elif ch == "telegram" and rdata.get("ok") is False:
                                 ok = False
