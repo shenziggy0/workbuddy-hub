@@ -68,7 +68,8 @@ def _build_request(channel: str, cfg: dict[str, Any], title: str, content: str) 
         }
     if channel == "wecom":
         url = _sign_wecom(cfg["webhook"], cfg.get("secret"))
-        return url, {"msgtype": "markdown", "content": {"content": content}}
+        md_text = f"### {title}\n{content}" if title else content
+        return url, {"msgtype": "markdown", "markdown": {"content": md_text}}
     if channel == "telegram":
         url = f"https://api.telegram.org/bot{cfg['bot_token']}/sendMessage"
         return url, {"chat_id": cfg["chat_id"], "text": f"{title}\n\n{content}"}
@@ -172,6 +173,20 @@ def push_send(
                 url, payload = _build_request(ch, cfg, title, content)
                 resp = cli.post(url, json=payload, headers={"Content-Type": "application/json"})
                 ok = 200 <= resp.status_code < 300
+                if ok:
+                    try:
+                        rdata = resp.json()
+                        if isinstance(rdata, dict):
+                            if "errcode" in rdata and rdata["errcode"] != 0:
+                                ok = False
+                            elif ch == "feishu" and rdata.get("code", 0) != 0:
+                                ok = False
+                            elif ch == "telegram" and rdata.get("ok") is False:
+                                ok = False
+                            elif ch == "bark" and rdata.get("code", 200) != 200:
+                                ok = False
+                    except Exception:
+                        pass
                 detail = resp.text[:200].replace("\n", " ")
                 results.append(
                     {

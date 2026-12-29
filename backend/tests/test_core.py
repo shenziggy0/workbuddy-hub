@@ -271,7 +271,7 @@ def test_webhook_multiline_template_and_rt_5xx_not_auth_expired(tmp_path: Path):
 
 
 async def _async_test_webhook_multiline_and_5xx(tmp_path: Path):
-    from app.notifier import _build_request
+    from app.notifier import _build_request, push_send
 
     # 1. 多行正文与引号在自定义 Webhook JSON 模板中应正确转义不崩溃
     url, payload = _build_request(
@@ -282,6 +282,14 @@ async def _async_test_webhook_multiline_and_5xx(tmp_path: Path):
     )
     assert url == "https://hook.local/test"
     assert payload == {"title": '标题"测试"', "content": "第一行\n第二行\n第三行"}
+
+    # 1b. 企业微信 markdown 报文结构与 errcode != 0 失败判定
+    _, wecom_payload = _build_request("wecom", {"webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k"}, "标题", "正文")
+    assert wecom_payload["msgtype"] == "markdown"
+    assert "markdown" in wecom_payload and "正文" in wecom_payload["markdown"]["content"]
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"errcode": 44004, "errmsg": "empty content"}))) as err_cli:
+        wecom_res = push_send("标题", "正文", {"wecom": {"enabled": True, "webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k"}}, ["wecom"], client=err_cli)
+    assert wecom_res[0]["status"] == "failed"
 
     # 2. RT 刷新遇到 502 不应误判为 auth_expired
     cfg = _make_settings(tmp_path)
