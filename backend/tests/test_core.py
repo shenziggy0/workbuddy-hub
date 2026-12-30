@@ -386,3 +386,97 @@ async def _async_test_scheduler_and_oauth(tmp_path: Path, monkeypatch):
         assert r_done.status_code == 200 and r_done.json()["status"] == "completed"
         assert r_done.json()["account"]["alias"] == "一键号"
         assert r_done.json()["account"]["auth_channel"] == "rt"
+
+
+def test_stale_snapshot_resets_daily_status_after_midnight(tmp_path: Path):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from app.db import get_conn
+
+    cfg = _make_settings(tmp_path)
+    init_db(cfg.db_path)
+
+    tz = ZoneInfo(cfg.tz)
+    now_dt = datetime.now(tz)
+    yesterday_dt = now_dt - timedelta(days=1)
+    yesterday_str = yesterday_dt.strftime("%Y-%m-%d")
+    yesterday_utc = yesterday_dt.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%d %H:%M:%S")
+    today_str = now_dt.strftime("%Y-%m-%d")
+
+    snap_with_date = {
+        "snapshot_date": yesterday_str,
+        "total_credits": 1122.76,
+        "available_credits": 1122.76,
+        "streak_days": 3,
+        "today_checked_in": True,
+        "today_credit": 10,
+        "travel": {"available": True, "state": "idle", "daily_limit_reached": True},
+    }
+    legacy_snap_without_date = {
+        "total_credits": 212.95,
+        "available_credits": 212.95,
+        "streak_days": 33,
+        "today_checked_in": True,
+        "today_credit": 10,
+        "travel": {
+            "available": True,
+            "state": "idle",
+            "server_now": int(yesterday_dt.timestamp()),
+            "daily_limit_reached": True,
+        },
+    }
+    today_snap = {
+        "snapshot_date": today_str,
+        "total_credits": 300,
+        "available_credits": 300,
+        "streak_days": 5,
+        "today_checked_in": True,
+        "today_credit": 20,
+        "travel": {"available": True, "state": "idle", "daily_limit_reached": True},
+    }
+
+    with get_conn(cfg.db_path) as conn:
+        conn.execute(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('admin', 'x', 'admin', 1)"
+        )
+        for alias, snap, last_date, upd in [
+            ("昨日新快照", snap_with_date, yesterday_str, yesterday_utc),
+            ("昨日旧快照", legacy_snap_without_date, yesterday_str, yesterday_utc),
+            ("今日快照", today_snap, today_str, now_dt.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%d %H:%M:%S")),
+        ]:
+            conn.execute(
+                """
+                INSERT INTO wb_accounts (
+                    user_id, alias, group_tag, auth_channel, credential_enc, credential_masked,
+                    enabled, travel_auto, health_status, snapshot_json, last_checkin_date, updated_at
+                ) VALUES (1, ?, '', 'rt', 'enc', 'rt:****', 1, 1, 'healthy', ?, ?, ?)
+                """,
+                (alias, json.dumps(snap), last_date, upd),
+            )
+
+    from app.crypto import create_jwt
+    tok = create_jwt(1, "admin", "admin", cfg.secret_key, 24)
+    hdr = {"Authorization": f"Bearer {tok}"}
+
+    with TestClient(create_app(cfg)) as client:
+        summary = client.get("/api/dashboard/summary", headers=hdr).json()
+        assert summary["total_accounts"] == 3
+        assert summary["checked_in_today"] == 1
+        assert summary["unchecked_today"] == 2
+
+        items = {a["alias"]: a for a in client.get("/api/accounts", headers=hdr).json()["items"]}
+        assert items["昨日新快照"]["snapshot"]["today_checked_in"] is False
+        assert items["昨日新快照"]["snapshot"]["travel"]["daily_limit_reached"] is False
+        assert items["昨日旧快照"]["snapshot"]["today_checked_in"] is False
+        assert items["昨日旧快照"]["snapshot"]["travel"]["daily_limit_reached"] is False
+        assert items["今日快照"]["snapshot"]["today_checked_in"] is True
+        assert items["今日快照"]["snapshot"]["travel"]["daily_limit_reached"] is True
+
+        admin_items = {a["alias"]: a for a in client.get("/api/admin/accounts", headers=hdr).json()["items"]}
+        assert admin_items["昨日新快照"]["today_checked_in"] is False
+        assert admin_items["昨日新快照"]["travel_text"] == "空闲"
+        assert admin_items["昨日旧快照"]["today_checked_in"] is False
+        assert admin_items["昨日旧快照"]["travel_text"] == "空闲"
+        assert admin_items["今日快照"]["today_checked_in"] is True
+        assert admin_items["今日快照"]["travel_text"] == "今日上限"

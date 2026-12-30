@@ -15,6 +15,7 @@ from ..deps import get_app_settings, get_current_user
 from ..services.runner import (
     AccountBusyError,
     compute_next_travel_check,
+    normalize_snapshot_for_today,
     run_account,
     serialize_account_row,
 )
@@ -67,7 +68,7 @@ def dashboard_summary(
 ):
     with get_conn(settings.db_path) as conn:
         rows = conn.execute(
-            "SELECT health_status, snapshot_json FROM wb_accounts WHERE user_id = ?",
+            "SELECT health_status, snapshot_json, last_checkin_date, updated_at FROM wb_accounts WHERE user_id = ?",
             (user["id"],),
         ).fetchall()
 
@@ -88,6 +89,12 @@ def dashboard_summary(
                 snap = json.loads(r["snapshot_json"])
             except Exception:
                 snap = None
+        snap = normalize_snapshot_for_today(
+            snap,
+            tz=settings.tz,
+            last_checkin_date=r["last_checkin_date"],
+            updated_at=r["updated_at"],
+        )
         if isinstance(snap, dict):
             if snap.get("today_checked_in"):
                 checked_in_today += 1
@@ -214,7 +221,7 @@ async def oauth_poll(
             )
             acc_id = cur.lastrowid
         row = conn.execute("SELECT * FROM wb_accounts WHERE id = ?", (acc_id,)).fetchone()
-    return {"status": "completed", "account": serialize_account_row(row)}
+    return {"status": "completed", "account": serialize_account_row(row, tz=settings.tz)}
 
 
 @router.get("/api/accounts")
@@ -237,7 +244,7 @@ def list_accounts(
 
     with get_conn(settings.db_path) as conn:
         rows = conn.execute(sql, params).fetchall()
-    return {"items": [serialize_account_row(r) for r in rows]}
+    return {"items": [serialize_account_row(r, tz=settings.tz) for r in rows]}
 
 
 @router.post("/api/accounts")
@@ -281,7 +288,7 @@ async def create_account(
         )
         new_id = cur.lastrowid
         row = conn.execute("SELECT * FROM wb_accounts WHERE id = ?", (new_id,)).fetchone()
-    return serialize_account_row(row)
+    return serialize_account_row(row, tz=settings.tz)
 
 
 @router.patch("/api/accounts/{account_id}")
@@ -345,7 +352,7 @@ async def update_account(
 
     with get_conn(settings.db_path) as conn:
         fresh = conn.execute("SELECT * FROM wb_accounts WHERE id = ?", (account_id,)).fetchone()
-    return serialize_account_row(fresh)
+    return serialize_account_row(fresh, tz=settings.tz)
 
 
 @router.delete("/api/accounts/{account_id}")

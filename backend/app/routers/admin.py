@@ -13,7 +13,7 @@ from ..config import Settings
 from ..crypto import hash_password
 from ..db import get_conn
 from ..deps import get_app_settings, require_admin
-from ..services.runner import AccountBusyError, run_account
+from ..services.runner import AccountBusyError, normalize_snapshot_for_today, run_account
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -207,7 +207,7 @@ def list_all_accounts(
         SELECT
             a.id, a.user_id, u.username AS owner_username,
             a.alias, a.group_tag, a.auth_channel, a.enabled, a.travel_auto,
-            a.health_status, a.last_error, a.snapshot_json, a.updated_at
+            a.health_status, a.last_error, a.snapshot_json, a.last_checkin_date, a.updated_at
         FROM wb_accounts a
         JOIN users u ON u.id = a.user_id
     """
@@ -228,6 +228,12 @@ def list_all_accounts(
                 snap = json.loads(r["snapshot_json"])
             except Exception:
                 snap = None
+        snap = normalize_snapshot_for_today(
+            snap,
+            tz=settings.tz,
+            last_checkin_date=r["last_checkin_date"],
+            updated_at=r["updated_at"],
+        )
         avail = None
         exp48 = None
         exp48_avail = False

@@ -755,6 +755,7 @@ def _build_snapshot(
     checkin_total_credits = status_data.get("total_credits")
 
     return {
+        "snapshot_date": today.strftime("%Y-%m-%d"),
         "total_credits": available_credits if available_credits is not None else checkin_total_credits,
         "available_credits": available_credits,
         "checkin_total_credits": checkin_total_credits,

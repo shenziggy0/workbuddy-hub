@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -53,13 +53,78 @@ def compute_next_travel_check(travel_auto: bool, snapshot: dict[str, Any]) -> in
     return None
 
 
-def serialize_account_row(row: Any) -> dict[str, Any]:
+def _resolve_snapshot_date(
+    snap: dict[str, Any],
+    tz: str = "Asia/Shanghai",
+    updated_at: str | None = None,
+) -> str | None:
+    snap_date = snap.get("snapshot_date")
+    if isinstance(snap_date, str) and len(snap_date) >= 10:
+        return snap_date[:10]
+
+    tz_info = ZoneInfo(tz)
+    travel = snap.get("travel")
+    if isinstance(travel, dict):
+        server_now = travel.get("server_now")
+        if isinstance(server_now, (int, float)) and server_now > 0:
+            try:
+                return datetime.fromtimestamp(server_now, tz=tz_info).strftime("%Y-%m-%d")
+            except Exception:
+                pass
+
+    if isinstance(updated_at, str) and updated_at.strip():
+        raw = updated_at.strip().replace("T", " ").rstrip("Z")
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
+            try:
+                dt = datetime.strptime(raw, fmt).replace(tzinfo=timezone.utc)
+                return dt.astimezone(tz_info).strftime("%Y-%m-%d")
+            except ValueError:
+                continue
+    return None
+
+
+def normalize_snapshot_for_today(
+    snap: dict[str, Any] | None,
+    *,
+    tz: str = "Asia/Shanghai",
+    last_checkin_date: str | None = None,
+    updated_at: str | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(snap, dict):
+        return None
+
+    today_str = datetime.now(ZoneInfo(tz)).strftime("%Y-%m-%d")
+    snap_date = _resolve_snapshot_date(snap, tz=tz, updated_at=updated_at)
+    is_stale_day = snap_date is not None and snap_date != today_str
+
+    out = dict(snap)
+    if out.get("today_checked_in"):
+        if is_stale_day or (last_checkin_date and last_checkin_date != today_str):
+            out["today_checked_in"] = False
+            out["today_credit"] = None
+
+    travel = out.get("travel")
+    if isinstance(travel, dict) and is_stale_day and travel.get("daily_limit_reached"):
+        travel_copy = dict(travel)
+        travel_copy["daily_limit_reached"] = False
+        out["travel"] = travel_copy
+
+    return out
+
+
+def serialize_account_row(row: Any, tz: str = "Asia/Shanghai") -> dict[str, Any]:
     snap = None
     if row["snapshot_json"]:
         try:
             snap = json.loads(row["snapshot_json"])
         except Exception:
             snap = None
+    snap = normalize_snapshot_for_today(
+        snap,
+        tz=tz,
+        last_checkin_date=row["last_checkin_date"],
+        updated_at=row["updated_at"],
+    )
     return {
         "id": row["id"],
         "alias": row["alias"],
@@ -172,7 +237,7 @@ async def run_account(
                 updated_row = conn.execute("SELECT * FROM wb_accounts WHERE id = ?", (account_id,)).fetchone()
 
             return {
-                "account": serialize_account_row(updated_row),
+                "account": serialize_account_row(updated_row, tz=settings.tz),
                 "results": results,
             }
 
@@ -223,7 +288,7 @@ async def run_account(
                     )
 
             return {
-                "account": serialize_account_row(updated_row),
+                "account": serialize_account_row(updated_row, tz=settings.tz),
                 "results": [
                     {
                         "task_type": task_type,
@@ -260,7 +325,7 @@ async def run_account(
                 updated_row = conn.execute("SELECT * FROM wb_accounts WHERE id = ?", (account_id,)).fetchone()
 
             return {
-                "account": serialize_account_row(updated_row),
+                "account": serialize_account_row(updated_row, tz=settings.tz),
                 "results": [
                     {
                         "task_type": task_type,
