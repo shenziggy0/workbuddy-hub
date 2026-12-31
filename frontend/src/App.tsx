@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronRight,
   Compass,
@@ -11,13 +11,35 @@ import {
   Sun,
   Trash2,
 } from "lucide-react";
-import { apiRequest, getStoredToken, setStoredToken } from "./api";
+import { apiRequest, getStoredToken, localLogin, setStoredToken } from "./api";
 import { AccountDrawer } from "./components/AccountDrawer";
 import { AccountModal } from "./components/AccountModal";
 import { AdminView } from "./components/AdminView";
 import { AuthPage } from "./components/AuthPage";
+import { DesktopSettings } from "./components/DesktopSettings";
+import { LocalClientsPanel } from "./components/LocalClientsPanel";
 import { SettingsView } from "./components/SettingsView";
-import type { DashboardSummary, PanelUser, WbAccount } from "./types";
+import {
+  confirmAction,
+  getLocalClientsStatus,
+  initDesktop,
+  isDesktop,
+  nativeMessage,
+  saveDesktopConfig,
+  subscribeDesktopEvents,
+  syncTrayMenu,
+  type TrayAction,
+} from "./desktop";
+import { errorText, importLocalClient, rollbackClient, switchLocalClient } from "./localClients";
+import {
+  CLIENT_LABEL,
+  type ClientTarget,
+  type DashboardSummary,
+  type DesktopConfig,
+  type LocalClientsStatus,
+  type PanelUser,
+  type WbAccount,
+} from "./types";
 
 type TabView = "dashboard" | "settings" | "admin";
 
@@ -51,6 +73,12 @@ export default function App() {
   const [drawerAccount, setDrawerAccount] = useState<WbAccount | null>(null);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
+  // 以下状态仅桌面端使用
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [desktopConfig, setDesktopConfig] = useState<DesktopConfig | null>(null);
+  const [clients, setClients] = useState<LocalClientsStatus | null>(null);
+  const [clientBusy, setClientBusy] = useState(false);
+
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
     localStorage.setItem("wb_theme", dark ? "dark" : "light");
@@ -62,7 +90,17 @@ export default function App() {
   }, []);
 
   const bootstrap = useCallback(async () => {
+    setBooting(true);
+    setBootError(null);
     try {
+      if (isDesktop) {
+        const cfg = await initDesktop();
+        setDesktopConfig(cfg);
+        if (cfg.mode === "local") {
+          setUser(await localLogin());
+          return;
+        }
+      }
       const boot = await apiRequest<{ initialized: boolean }>("/api/auth/bootstrap-status");
       setInitialized(boot.initialized);
       if (getStoredToken()) {
@@ -73,6 +111,9 @@ export default function App() {
           setUser(null);
         }
       }
+    } catch (err) {
+      if (!isDesktop) throw err;
+      setBootError(errorText(err, "启动失败"));
     } finally {
       setBooting(false);
     }
@@ -97,6 +138,91 @@ export default function App() {
       loadDashboard().catch(() => {});
     }
   }, [user, tab, loadDashboard]);
+
+  const refreshClients = useCallback(async () => {
+    if (isDesktop) setClients(await getLocalClientsStatus());
+  }, []);
+
+  useEffect(() => {
+    if (!isDesktop || !user) return;
+    // 应用长期常驻，切回窗口时同步后台签到结果与本机登录态
+    const refresh = () => {
+      refreshClients().catch(() => {});
+      loadDashboard().catch(() => {});
+    };
+    refreshClients().catch(() => {});
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [user, refreshClients, loadDashboard]);
+
+  useEffect(() => {
+    if (isDesktop) syncTrayMenu(accounts).catch(() => {});
+  }, [accounts, clients]);
+
+  /** 统一处理导入、切号、回滚：同一时间只执行一个，完成后刷新状态。返回提示文案，取消时返回 null。 */
+  const runClientAction = async (action: () => Promise<string | null>): Promise<string | null> => {
+    setClientBusy(true);
+    setBatchMsg(null);
+    try {
+      const message = await action();
+      if (message) setBatchMsg(message);
+      return message;
+    } finally {
+      setClientBusy(false);
+      refreshClients().catch(() => {});
+      loadDashboard().catch(() => {});
+    }
+  };
+
+  const handleClientAction = (action: () => Promise<string | null>) => {
+    runClientAction(action).catch((err) => setBatchMsg(errorText(err, "操作失败")));
+  };
+
+  const switchTo = (acc: WbAccount, target: ClientTarget) => () =>
+    switchLocalClient(acc, target, desktopConfig?.auto_restart_workbuddy ?? false);
+
+  // 托盘操作时主窗口通常是隐藏的，结果用系统对话框反馈
+  const handleTrayAction = async (action: TrayAction) => {
+    try {
+      if (!user) throw new Error("请先在主窗口登录");
+      if (action.kind === "checkin_all") {
+        const res = await apiRequest<{ queued_count: number }>("/api/accounts/run-all", {
+          method: "POST",
+          body: JSON.stringify({ action: "all" }),
+        });
+        await nativeMessage(`已开始为 ${res.queued_count} 个启用账号签到，将在后台依次完成。`);
+        return;
+      }
+      const acc = accounts.find((a) => a.id === action.account_id);
+      if (!acc) throw new Error("账号不存在，请打开主窗口刷新");
+      const message = await runClientAction(switchTo(acc, action.target));
+      if (message) await nativeMessage(message);
+    } catch (err) {
+      await nativeMessage(errorText(err, "操作失败"), true);
+    }
+  };
+
+  // 事件只订阅一次，通过 ref 始终调用最新的处理函数
+  const desktopHandlers = useRef({ handleTrayAction, loadDashboard });
+  desktopHandlers.current = { handleTrayAction, loadDashboard };
+  useEffect(() => {
+    if (!isDesktop) return;
+    return subscribeDesktopEvents({
+      onTrayAction: (action) => void desktopHandlers.current.handleTrayAction(action),
+      onSidecarRestarted: () => void desktopHandlers.current.loadDashboard().catch(() => {}),
+    });
+  }, []);
+
+  const switchToLocalMode = async () => {
+    if (!desktopConfig) return;
+    const { local_api_base: _, ...rest } = desktopConfig;
+    try {
+      await saveDesktopConfig({ ...rest, mode: "local" });
+      window.location.reload();
+    } catch (err) {
+      setBootError(errorText(err, "切换失败"));
+    }
+  };
 
   const groups = useMemo(() => {
     const set = new Set<string>();
@@ -153,7 +279,7 @@ export default function App() {
   };
 
   const handleDeleteAccount = async (acc: WbAccount) => {
-    if (!window.confirm(`确定删除托管账号「${acc.alias}」？`)) return;
+    if (!(await confirmAction(`确定删除托管账号「${acc.alias}」？`, "删除"))) return;
     await apiRequest(`/api/accounts/${acc.id}`, { method: "DELETE" });
     await loadDashboard();
   };
@@ -161,6 +287,7 @@ export default function App() {
   const handleLogout = () => {
     setStoredToken(null);
     setUser(null);
+    setAccounts([]);
     setTab("dashboard");
   };
 
@@ -172,15 +299,43 @@ export default function App() {
     );
   }
 
+  const remoteBar = desktopConfig?.mode === "remote" && (
+    <div className="fixed bottom-0 inset-x-0 py-4 px-6 flex flex-wrap items-center justify-center gap-3 text-[13px] text-[var(--aw-ink-secondary)]">
+      <span>远端服务器：{desktopConfig.remote_url}</span>
+      <button type="button" onClick={switchToLocalMode} className="text-[var(--aw-link)] hover:underline">
+        切回本地模式
+      </button>
+    </div>
+  );
+
+  if (bootError) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center gap-4 px-6 text-center">
+        <p className="text-[15px] max-w-[460px]">{bootError}</p>
+        <button
+          type="button"
+          onClick={() => bootstrap()}
+          className="aw-pill-primary px-5 py-2 text-[13px] font-medium"
+        >
+          重试
+        </button>
+        {remoteBar}
+      </div>
+    );
+  }
+
   if (!user) {
     return (
-      <AuthPage
-        initialized={initialized}
-        onSuccess={(u) => {
-          setInitialized(true);
-          setUser(u);
-        }}
-      />
+      <>
+        <AuthPage
+          initialized={initialized}
+          onSuccess={(u) => {
+            setInitialized(true);
+            setUser(u);
+          }}
+        />
+        {remoteBar}
+      </>
     );
   }
 
@@ -248,18 +403,23 @@ export default function App() {
             >
               {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
             </button>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="text-[var(--aw-ink-secondary)] hover:text-[var(--aw-ink)] transition"
-            >
-              退出
-            </button>
+            {desktopConfig?.mode !== "local" && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="text-[var(--aw-ink-secondary)] hover:text-[var(--aw-ink)] transition"
+              >
+                退出
+              </button>
+            )}
           </div>
         </div>
       </header>
 
       <main className="flex-1 max-w-[1080px] w-full mx-auto px-5 py-8 sm:py-10">
+        {tab === "settings" && desktopConfig && (
+          <DesktopSettings config={desktopConfig} onSaved={setDesktopConfig} />
+        )}
         {tab === "settings" && <SettingsView />}
         {tab === "admin" && user.role === "admin" && <AdminView />}
         {tab === "dashboard" && (
@@ -351,6 +511,15 @@ export default function App() {
               <div className="aw-surface px-4 py-3 text-[13px] text-[var(--aw-link)]">
                 {batchMsg}
               </div>
+            )}
+
+            {clients && (
+              <LocalClientsPanel
+                status={clients}
+                busy={clientBusy}
+                onImport={(target) => handleClientAction(() => importLocalClient(target))}
+                onRollback={(target) => handleClientAction(() => rollbackClient(target))}
+              />
             )}
 
             {/* 筛选栏 + 账号列表 */}
@@ -550,6 +719,26 @@ export default function App() {
                                     <Trash2 className="w-3.5 h-3.5" />
                                   </button>
                                 </div>
+                                {isDesktop && (
+                                  <div className="flex justify-end gap-1.5 mt-1.5">
+                                    {(Object.keys(CLIENT_LABEL) as ClientTarget[]).map((target) => (
+                                      <button
+                                        key={target}
+                                        type="button"
+                                        disabled={clientBusy || acc.auth_channel !== "rt"}
+                                        onClick={() => handleClientAction(switchTo(acc, target))}
+                                        title={
+                                          acc.auth_channel === "rt"
+                                            ? `把本机 ${CLIENT_LABEL[target]} 切换为该账号`
+                                            : "网页会话账号没有 Refresh Token，不支持切换到本机客户端"
+                                        }
+                                        className="whitespace-nowrap px-2.5 py-1 rounded-full border border-[var(--aw-border-subtle)] text-[11px] text-[var(--aw-ink-secondary)] hover:text-[var(--aw-ink)] disabled:opacity-40 disabled:hover:text-[var(--aw-ink-secondary)] transition"
+                                      >
+                                        切到 {CLIENT_LABEL[target]}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
                               </td>
                             </tr>
                           );

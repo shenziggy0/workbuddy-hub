@@ -28,7 +28,7 @@ class AccountBusyError(RuntimeError):
     pass
 
 
-def _get_lock(account_id: int) -> asyncio.Lock:
+def account_lock(account_id: int) -> asyncio.Lock:
     lock = _account_locks.get(account_id)
     if lock is None:
         lock = asyncio.Lock()
@@ -150,7 +150,7 @@ async def run_account(
     trigger_source: str = "manual",
     http_client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    lock = _get_lock(account_id)
+    lock = account_lock(account_id)
     if lock.locked():
         raise AccountBusyError("该账号当前有任务正在执行，请稍后再试")
 

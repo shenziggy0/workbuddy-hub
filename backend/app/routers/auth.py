@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ipaddress
 import re
+import secrets
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -38,6 +40,45 @@ def bootstrap_status(request: Request):
     with get_conn(settings.db_path) as conn:
         cnt = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
     return {"initialized": cnt > 0}
+
+
+def _is_loopback_request(request: Request) -> bool:
+    """来源 IP 与 Host 必须都是本机；校验 Host 可防止恶意网页用 DNS 重绑定骗取令牌。"""
+    client_host = request.client.host if request.client else ""
+    try:
+        if not ipaddress.ip_address(client_host).is_loopback:
+            return False
+    except ValueError:
+        return False
+    return request.url.hostname in ("127.0.0.1", "::1", "localhost")
+
+
+@router.post("/local-bootstrap")
+def local_bootstrap(request: Request, settings: Settings = Depends(get_app_settings)):
+    """桌面端本地模式免登：为本机唯一使用者签发管理员 JWT。"""
+    if not settings.local_auto_login:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+    if not _is_loopback_request(request):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="仅允许本机访问")
+
+    with get_conn(settings.db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"] == 0:
+            # 密码随机生成且不保存：本地管理员只能通过免登进入
+            conn.execute(
+                "INSERT INTO users (username, password_hash, role, is_active) VALUES ('local', ?, 'admin', 1)",
+                (hash_password(secrets.token_urlsafe(32)),),
+            )
+        user = conn.execute(
+            "SELECT id, username, role FROM users WHERE role = 'admin' AND is_active = 1 ORDER BY id LIMIT 1"
+        ).fetchone()
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有可用的管理员账号")
+
+    token = create_jwt(
+        user["id"], user["username"], user["role"], settings.secret_key, settings.jwt_expire_hours
+    )
+    return {"token": token, "user": dict(user)}
 
 
 @router.post("/register")

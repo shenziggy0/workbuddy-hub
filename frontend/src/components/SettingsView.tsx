@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { apiRequest } from "../api";
+import { isLocalMode } from "../desktop";
 import type { UserSettingsData } from "../types";
 
 const CHANNEL_META: {
@@ -246,6 +247,9 @@ export const SettingsView: React.FC = () => {
                     </label>
                     <input
                       type="text"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       value={String(cfg[f.name] || "")}
                       onChange={(e) => updateChannelField(ch.key, f.name, e.target.value)}
                       placeholder={f.placeholder}
@@ -259,32 +263,35 @@ export const SettingsView: React.FC = () => {
         </div>
       </form>
 
-      <form onSubmit={handlePasswordChange} className="aw-card p-6 space-y-4">
-        <h2 className="text-[16px] font-semibold text-[var(--aw-ink)]">修改面板登录密码</h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <input
-            type="password"
-            required
-            value={oldPw}
-            onChange={(e) => setOldPw(e.target.value)}
-            placeholder="原密码"
-            className="aw-input px-3.5 py-2.5 text-[14px]"
-          />
-          <input
-            type="password"
-            required
-            minLength={8}
-            value={newPw}
-            onChange={(e) => setNewPw(e.target.value)}
-            placeholder="新密码（至少 8 位）"
-            className="aw-input px-3.5 py-2.5 text-[14px]"
-          />
-        </div>
-        {pwMsg && <p className="text-[13px] text-[var(--aw-link)]">{pwMsg}</p>}
-        <button type="submit" className="aw-pill-secondary px-5 py-2 text-[13px] font-medium">
-          更新密码
-        </button>
-      </form>
+      {/* 桌面本地模式免登，没有可修改的密码 */}
+      {!isLocalMode() && (
+        <form onSubmit={handlePasswordChange} className="aw-card p-6 space-y-4">
+          <h2 className="text-[16px] font-semibold text-[var(--aw-ink)]">修改面板登录密码</h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <input
+              type="password"
+              required
+              value={oldPw}
+              onChange={(e) => setOldPw(e.target.value)}
+              placeholder="原密码"
+              className="aw-input px-3.5 py-2.5 text-[14px]"
+            />
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={newPw}
+              onChange={(e) => setNewPw(e.target.value)}
+              placeholder="新密码（至少 8 位）"
+              className="aw-input px-3.5 py-2.5 text-[14px]"
+            />
+          </div>
+          {pwMsg && <p className="text-[13px] text-[var(--aw-link)]">{pwMsg}</p>}
+          <button type="submit" className="aw-pill-secondary px-5 py-2 text-[13px] font-medium">
+            更新密码
+          </button>
+        </form>
+      )}
     </div>
   );
 };

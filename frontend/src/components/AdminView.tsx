@@ -148,6 +148,9 @@ export const AdminView: React.FC = () => {
               type="text"
               required
               minLength={3}
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               value={newUser}
               onChange={(e) => setNewUser(e.target.value)}
               placeholder="新用户名"

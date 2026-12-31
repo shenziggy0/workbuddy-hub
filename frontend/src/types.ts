@@ -141,3 +141,34 @@ export interface InviteItem {
   expires_at: number | null;
   created_at: string;
 }
+
+export type ClientTarget = "workbuddy" | "codebuddy";
+
+export const CLIENT_LABEL: Record<ClientTarget, string> = {
+  workbuddy: "WorkBuddy",
+  codebuddy: "CodeBuddy",
+};
+
+export interface DesktopConfig {
+  mode: "local" | "remote";
+  local_api_base: string;
+  remote_url: string;
+  auto_restart_workbuddy: boolean;
+  launch_at_login: boolean;
+}
+
+export interface LocalClientStatus {
+  installed: boolean;
+  auth_file_exists: boolean;
+  credential_readable: boolean;
+  uid: string | null;
+  nickname: string | null;
+  expires_at: number | null;
+  is_running: boolean;
+  has_backup: boolean;
+}
+
+export type LocalClientsStatus = Record<ClientTarget, LocalClientStatus>;
+
+/** 后端下发的认证包，前端只负责转交给桌面壳写入，不读取其中的令牌。 */
+export type DesktopAuthBundle = Record<string, unknown>;

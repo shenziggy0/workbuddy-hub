@@ -1,0 +1,13 @@
+{
+  "name": "workbuddy-auto-desktop",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "bash scripts/dev.sh",
+    "build": "bash scripts/build.sh"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  }
+}

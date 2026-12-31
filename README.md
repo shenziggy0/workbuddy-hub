@@ -28,8 +28,25 @@ docker compose up -d --build
 
 访问 `http://localhost:8000`，数据持久化在 `./data` 目录（含 `workbuddy.db` 与 `.secret_key`）。
 
-## 运行核心测试
+### 方式三：macOS 桌面端
+
+内置后端，免登录即用；关闭窗口后常驻菜单栏，继续定时签到。数据保存在 `~/Library/Application Support/workbuddy-auto/`。
 
 ```bash
-cd backend && ../.venv/bin/python -m pytest -v tests/test_core.py
+./desktop/scripts/build.sh   # 需要 Node 22、Python 3.12、Rust
+```
+
+产物在 `desktop/src-tauri/target/release/bundle/`（`.app` 与 `.dmg`，仅 Apple Silicon）。安装包未经公证，复制到其他 Mac 后首次打开需在「系统设置 → 隐私与安全性」中放行。
+
+- **本机切号**：把看板里的 RT 账号切换为本机 WorkBuddy 或 CodeBuddy 的登录账号，切换前自动备份，可一键恢复。网页会话账号没有 Refresh Token，不支持切换。
+- **导入本机账号**：CodeBuddy 可直接导入。新版 WorkBuddy 会加密登录态，无法导入，请用「添加账号」登录。
+- **连接远端服务器**：在「推送与调度 → 桌面端」填写服务器地址（需 HTTPS），并在服务器上设置 `CORS_ORIGINS=tauri://localhost`。
+
+开发调试运行 `./desktop/scripts/dev.sh`，直连本地 uvicorn 与 Vite，无需先打包。
+
+## 运行测试
+
+```bash
+cd backend && ../.venv/bin/python -m pytest
+cd desktop/src-tauri && cargo test
 ```

@@ -3,26 +3,32 @@ from __future__ import annotations
 import asyncio
 import json
 import random
-from typing import Literal
+import time
+from typing import Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 
 from ..config import Settings
-from ..crypto import encrypt_json
+from ..crypto import decrypt_json, encrypt_json
 from ..db import get_conn
 from ..deps import get_app_settings, get_current_user
 from ..services.runner import (
     AccountBusyError,
+    account_lock,
     compute_next_travel_check,
     normalize_snapshot_for_today,
     run_account,
     serialize_account_row,
 )
 from ..wb_protocol import (
+    AuthExpiredError,
+    exchange_refresh_token_full,
+    fetch_local_account_meta,
     mask_credential_summary,
     poll_plugin_oauth,
     start_plugin_oauth,
+    token_subject,
     validate_and_probe,
 )
 
@@ -36,6 +42,8 @@ class CreateAccountReq(BaseModel):
     raw_credential: str = Field(..., min_length=10)
     travel_auto: bool = True
     preferred_location_id: int | None = Field(default=None, ge=1, le=4)
+    # 桌面端从本机 .info 导入时附带的账号资料，含 PII，只能加密入库
+    local_account_meta: dict[str, Any] | None = None
 
 
 class UpdateAccountReq(BaseModel):
@@ -46,6 +54,7 @@ class UpdateAccountReq(BaseModel):
     travel_auto: bool | None = None
     preferred_location_id: int | None = Field(default=None, ge=1, le=4)
     clear_preferred_location: bool = False
+    local_account_meta: dict[str, Any] | None = None
 
 
 class RunAccountReq(BaseModel):
@@ -59,6 +68,33 @@ class OAuthPollReq(BaseModel):
     travel_auto: bool = True
     preferred_location_id: int | None = Field(default=None, ge=1, le=4)
     update_account_id: int | None = None
+
+
+def _meta_uid(meta: Any) -> str | None:
+    account = meta.get("account") if isinstance(meta, dict) else None
+    uid = account.get("uid") if isinstance(account, dict) else None
+    return str(uid) if uid else None
+
+
+def _load_credential(row: Any, settings: Settings) -> dict[str, Any]:
+    """解密已存凭据；密钥不匹配等无法解密的情况按空凭据处理，允许用户重新录入覆盖。"""
+    try:
+        return decrypt_json(row["credential_enc"], settings.secret_key)
+    except ValueError:
+        return {}
+
+
+def _find_account_by_uid(settings: Settings, user_id: int, uid: str) -> int | None:
+    """在当前用户的 RT 账号中按 uid 查找，避免重复导入同一个本机账号。"""
+    with get_conn(settings.db_path) as conn:
+        rows = conn.execute(
+            "SELECT id, credential_enc FROM wb_accounts WHERE user_id = ? AND auth_channel = 'rt'",
+            (user_id,),
+        ).fetchall()
+    for row in rows:
+        if _meta_uid(_load_credential(row, settings).get("local_account_meta")) == uid:
+            return row["id"]
+    return None
 
 
 @router.get("/api/dashboard/summary")
@@ -253,12 +289,26 @@ async def create_account(
     user: dict = Depends(get_current_user),
     settings: Settings = Depends(get_app_settings),
 ):
+    uid = _meta_uid(body.local_account_meta) if body.auth_channel == "rt" else None
+    if uid:
+        existing_id = _find_account_by_uid(settings, user["id"], uid)
+        if existing_id is not None:
+            # 重复导入同一本机账号：只更新凭据，保留用户已设置的别名、分组等
+            return await update_account(
+                existing_id,
+                UpdateAccountReq(raw_credential=body.raw_credential, local_account_meta=body.local_account_meta),
+                user,
+                settings,
+            )
+
     try:
         cred, snapshot = await asyncio.to_thread(
             validate_and_probe, body.auth_channel, body.raw_credential, settings.tz
         )
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    if body.auth_channel == "rt" and body.local_account_meta:
+        cred["local_account_meta"] = body.local_account_meta
 
     cred_enc = encrypt_json(cred, settings.secret_key)
     masked = mask_credential_summary(body.auth_channel, cred)
@@ -327,6 +377,15 @@ async def update_account(
             )
         except Exception as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        if row["auth_channel"] == "rt":
+            meta = body.local_account_meta
+            if meta is None:
+                # 粘贴的可能是另一个账号的令牌，归属不一致时丢弃旧资料，切号时会重新查询
+                kept = _load_credential(row, settings).get("local_account_meta")
+                if token_subject(cred["rt"]) in (None, _meta_uid(kept)):
+                    meta = kept
+            if meta:
+                cred["local_account_meta"] = meta
         updates["credential_enc"] = encrypt_json(cred, settings.secret_key)
         updates["credential_masked"] = mask_credential_summary(row["auth_channel"], cred)
         updates["health_status"] = "healthy"
@@ -335,7 +394,11 @@ async def update_account(
         updates["snapshot_json"] = json.dumps(snapshot, ensure_ascii=False)
         t_auto = bool(updates.get("travel_auto", row["travel_auto"]))
         updates["next_travel_check_at"] = compute_next_travel_check(t_auto, snapshot)
-    elif body.travel_auto is not None:
+    elif body.local_account_meta is not None and row["auth_channel"] == "rt":
+        cred = {**_load_credential(row, settings), "local_account_meta": body.local_account_meta}
+        updates["credential_enc"] = encrypt_json(cred, settings.secret_key)
+
+    if body.raw_credential is None and body.travel_auto is not None:
         existing_snap = {}
         if row["snapshot_json"]:
             try:
@@ -353,6 +416,108 @@ async def update_account(
     with get_conn(settings.db_path) as conn:
         fresh = conn.execute("SELECT * FROM wb_accounts WHERE id = ?", (account_id,)).fetchone()
     return serialize_account_row(fresh, tz=settings.tz)
+
+
+def _expires_at_ms(now_ms: int, seconds: Any) -> int | None:
+    return now_ms + int(seconds) * 1000 if isinstance(seconds, (int, float)) else None
+
+
+@router.post("/api/accounts/{account_id}/desktop-auth-bundle")
+async def desktop_auth_bundle(
+    account_id: int,
+    response: Response,
+    user: dict = Depends(get_current_user),
+    settings: Settings = Depends(get_app_settings),
+):
+    """刷新 RT 并返回可写入本机客户端 .info 的认证包。响应含明文令牌，严禁写入任何日志。"""
+    response.headers["Cache-Control"] = "no-store"
+    # 与签到任务共用同一把锁，避免两边同时刷新导致刚轮换的 RT 被旧值覆盖
+    async with account_lock(account_id):
+        with get_conn(settings.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM wb_accounts WHERE id = ? AND user_id = ?",
+                (account_id, user["id"]),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="账号不存在")
+        if row["auth_channel"] != "rt":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="网页会话账号没有 Refresh Token，不支持切换到本机客户端",
+            )
+
+        try:
+            cred = decrypt_json(row["credential_enc"], settings.secret_key)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        try:
+            tokens = await asyncio.to_thread(exchange_refresh_token_full, str(cred.get("rt") or ""))
+        except AuthExpiredError as exc:
+            with get_conn(settings.db_path) as conn:
+                conn.execute(
+                    "UPDATE wb_accounts SET health_status = 'auth_expired', last_error = ?, "
+                    "updated_at = datetime('now') WHERE id = ?",
+                    (str(exc), account_id),
+                )
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+
+        def save_credential() -> None:
+            with get_conn(settings.db_path) as conn:
+                conn.execute(
+                    "UPDATE wb_accounts SET credential_enc = ?, credential_masked = ? WHERE id = ?",
+                    (encrypt_json(cred, settings.secret_key), mask_credential_summary("rt", cred), account_id),
+                )
+
+        # 旧 RT 可能已随轮换失效，必须先落库再做后续查询
+        if tokens["rotated"]:
+            cred["rt"] = tokens["refreshToken"]
+            save_credential()
+
+        # 账号资料必须与令牌同属一个 uid，否则客户端会显示成另一个人
+        uid = token_subject(tokens["accessToken"])
+        meta = cred.get("local_account_meta")
+        if not _meta_uid(meta) or (uid and _meta_uid(meta) != uid):
+            meta = await asyncio.to_thread(
+                fetch_local_account_meta, tokens["accessToken"], tokens["domain"]
+            )
+            if meta:
+                cred["local_account_meta"] = meta
+                save_credential()
+            elif uid:
+                # 官方资料查询失败时的最小可用资料，不落库，下次切号会重新查询
+                meta = {
+                    "account": {
+                        "uid": uid,
+                        "nickname": row["alias"],
+                        "type": "personal",
+                        "lastLogin": True,
+                        "pluginEnabled": True,
+                    }
+                }
+
+    now_ms = int(time.time() * 1000)
+    meta = meta or {}
+    return {
+        "account_id": account_id,
+        "alias": row["alias"],
+        "auth": {
+            "accessToken": tokens["accessToken"],
+            "refreshToken": tokens["refreshToken"],
+            "expiresIn": tokens["expiresIn"],
+            "refreshExpiresIn": tokens["refreshExpiresIn"],
+            "tokenType": tokens["tokenType"],
+            "sessionState": tokens["sessionState"],
+            "domain": tokens["domain"],
+            "lastRefreshTime": now_ms,
+            "expiresAt": _expires_at_ms(now_ms, tokens["expiresIn"]),
+            "refreshExpiresAt": _expires_at_ms(now_ms, tokens["refreshExpiresIn"]),
+        },
+        "account": meta.get("account"),
+        "accounts": meta.get("accounts"),
+        "all_accounts": meta.get("all_accounts"),
+    }
 
 
 @router.delete("/api/accounts/{account_id}")

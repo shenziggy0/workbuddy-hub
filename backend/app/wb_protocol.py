@@ -14,6 +14,8 @@ PLUGIN_API = "https://copilot.tencent.com"
 REFRESH_PATH = "/v2/plugin/auth/token/refresh"
 OAUTH_STATE_PATH = "/v2/plugin/auth/state"
 OAUTH_TOKEN_PATH = "/v2/plugin/auth/token"
+ACCOUNTS_PATH = "/v2/plugin/accounts"
+DEFAULT_AUTH_DOMAIN = "www.codebuddy.cn"
 
 RT_BILLING_DOMAIN = "https://www.codebuddy.cn"
 WEB_CHECKIN_DOMAINS = ["https://www.workbuddy.cn", "https://www.codebuddy.cn"]
@@ -412,6 +414,13 @@ def poll_plugin_oauth(state: str, client: httpx.Client | None = None) -> dict[st
 
 
 def exchange_refresh_token(rt: str, client: httpx.Client | None = None) -> tuple[str, str | None]:
+    """用长效令牌换取 accessToken；第二个返回值仅在上游轮换了 RT 时非空。"""
+    data = exchange_refresh_token_full(rt, client)
+    return data["accessToken"], (data["refreshToken"] if data["rotated"] else None)
+
+
+def exchange_refresh_token_full(rt: str, client: httpx.Client | None = None) -> dict[str, Any]:
+    """刷新长效令牌并返回完整认证字段；refreshToken 始终是当前有效的那一个。"""
     own = client is None
     cli = client or _create_client()
     try:
@@ -434,13 +443,62 @@ def exchange_refresh_token(rt: str, client: httpx.Client | None = None) -> tuple
             if code in (401, 403, 10002, 10003) or any(k in msg.lower() for k in ("过期", "失效", "invalid", "expired", "unauth")):
                 raise AuthExpiredError(f"长效令牌刷新失败：{msg}")
             raise ProtocolError(f"长效令牌临时刷新异常：{msg}")
-        at = str(data["accessToken"])
-        new_rt = str(data.get("refreshToken") or "")
-        rotated_rt = new_rt if (new_rt and new_rt != rt) else None
-        return at, rotated_rt
+        new_rt = str(data.get("refreshToken") or "") or rt
+        return {
+            "accessToken": str(data["accessToken"]),
+            "refreshToken": new_rt,
+            "expiresIn": data.get("expiresIn"),
+            "refreshExpiresIn": data.get("refreshExpiresIn"),
+            "domain": data.get("domain") or DEFAULT_AUTH_DOMAIN,
+            "tokenType": data.get("tokenType") or "Bearer",
+            "sessionState": data.get("sessionState"),
+            "rotated": new_rt != rt,
+        }
     finally:
         if own:
             cli.close()
+
+
+def token_subject(access_token: str) -> str | None:
+    """读取 accessToken 的 sub（即账号 uid）。仅用于比对账号归属，不做签名校验。"""
+    try:
+        sub = json.loads(_b64url_decode(access_token.split(".")[1])).get("sub")
+    except Exception:
+        return None
+    return str(sub) if sub else None
+
+
+def fetch_local_account_meta(
+    access_token: str, domain: str, client: httpx.Client | None = None
+) -> dict[str, Any] | None:
+    """查询官方账号资料并整理成客户端 .info 所需结构；查询失败返回 None，由调用方降级。"""
+    own = client is None
+    cli = client or _create_client()
+    try:
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "X-Domain": domain,
+            "User-Agent": DEFAULT_UA,
+        }
+        st, body = _request_json(cli, "GET", PLUGIN_API + ACCOUNTS_PATH, headers)
+    finally:
+        if own:
+            cli.close()
+    data = body.get("data")
+    items = data.get("accounts") if isinstance(data, dict) else None
+    if st != 200 or body.get("code") != 0 or not isinstance(items, list):
+        return None
+    all_accounts = [a for a in items if isinstance(a, dict) and a.get("uid")]
+    uid = token_subject(access_token)
+    mine = [a for a in all_accounts if uid is None or a["uid"] == uid]
+    if not mine:
+        return None
+    current = next((a for a in mine if a.get("lastLogin")), mine[0])
+    return {
+        "account": current,
+        "accounts": [a for a in all_accounts if a.get("pluginEnabled")],
+        "all_accounts": all_accounts,
+    }
 
 
 def _probe_web_status(
@@ -859,7 +917,8 @@ def execute_account_actions(
             rt = str(stored_cred["rt"])
             access_token, rotated_rt = exchange_refresh_token(rt, cli)
             if rotated_rt:
-                rotated_cred = {"rt": rotated_rt}
+                # 保留 local_account_meta 等附加字段，只替换令牌本身
+                rotated_cred = {**stored_cred, "rt": rotated_rt}
             runtime_cred = {"access_token": access_token}
             checkin_base = RT_BILLING_DOMAIN
             status_data = _fetch_rt_status(cli, access_token)

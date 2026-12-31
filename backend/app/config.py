@@ -17,6 +17,10 @@ class Settings:
     scheduler_poll_seconds: int
     frontend_dist_dir: Path
     tz: str
+    # 桌面端 Sidecar 专用：允许本机回环地址免登，Web/Docker 部署必须保持关闭
+    local_auto_login: bool = False
+    # 允许跨域访问的来源；默认空表示不开启 CORS
+    cors_origins: tuple[str, ...] = ()
 
 
 def _load_or_create_secret_key(data_dir: Path) -> str:
@@ -51,6 +55,8 @@ def get_settings() -> Settings:
         os.environ.get("FRONTEND_DIST_DIR", str(base_dir / "frontend" / "dist"))
     ).resolve()
     tz = os.environ.get("TZ", "Asia/Shanghai")
+    local_auto_login = os.environ.get("LOCAL_AUTO_LOGIN", "false").strip().lower() in ("1", "true", "yes")
+    cors_origins = tuple(o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip())
     return Settings(
         data_dir=data_dir,
         db_path=db_path,
@@ -60,4 +66,6 @@ def get_settings() -> Settings:
         scheduler_poll_seconds=scheduler_poll_seconds,
         frontend_dist_dir=frontend_dist_dir,
         tz=tz,
+        local_auto_login=local_auto_login,
+        cors_origins=cors_origins,
     )

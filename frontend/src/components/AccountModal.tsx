@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, Copy, ExternalLink, Loader2, X } from "lucide-react";
 import { apiRequest } from "../api";
+import { openExternal } from "../desktop";
 import type { WbAccount } from "../types";
 
 interface AccountModalProps {
@@ -79,7 +80,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       setOauthPolling(true);
       pollingActiveRef.current = true;
       setStatusMsg("已打开官方登录页，请在页面中完成扫码或登录，成功后将自动绑定（有效期 5 分钟）。");
-      window.open(res.auth_url, "_blank", "noopener,noreferrer");
+      await openExternal(res.auth_url);
 
       const deadline = Date.now() + 5 * 60 * 1000;
       const pollOnce = async () => {
@@ -385,6 +386,9 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                 <textarea
                   rows={3}
                   required={!isEdit}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   value={rawCredential}
                   onChange={(e) => setRawCredential(e.target.value)}
                   placeholder={

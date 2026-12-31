@@ -98,6 +98,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialized, onSuccess }) =>
               required
               minLength={3}
               maxLength={32}
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="3-32 位字母、数字或下划线"
@@ -128,6 +131,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialized, onSuccess }) =>
               <input
                 type="text"
                 required
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 value={inviteCode}
                 onChange={(e) => setInviteCode(e.target.value)}
                 placeholder="例如 WB-A1B2C3D4E5F6"

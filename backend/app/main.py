@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -35,6 +36,15 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="WorkBuddy Multi-Account Dashboard", lifespan=lifespan)
     app.state.settings = cfg
+
+    if cfg.cors_origins:
+        # 鉴权只走 Authorization 头，不使用 Cookie，因此无需 allow_credentials
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(cfg.cors_origins),
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     app.include_router(auth.router)
     app.include_router(accounts.router)
