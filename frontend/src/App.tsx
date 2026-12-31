@@ -16,6 +16,7 @@ import { AccountDrawer } from "./components/AccountDrawer";
 import { AccountModal } from "./components/AccountModal";
 import { AdminView } from "./components/AdminView";
 import { AuthPage } from "./components/AuthPage";
+import { CoffeeButton, CoffeeSupport } from "./components/CoffeeSupport";
 import { DesktopSettings } from "./components/DesktopSettings";
 import { LocalClientsPanel } from "./components/LocalClientsPanel";
 import { SettingsView } from "./components/SettingsView";
@@ -80,6 +81,7 @@ export default function App() {
   const [desktopConfig, setDesktopConfig] = useState<DesktopConfig | null>(null);
   const [clients, setClients] = useState<LocalClientsStatus | null>(null);
   const [clientBusy, setClientBusy] = useState(false);
+  const [coffeeOpen, setCoffeeOpen] = useState(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
@@ -406,6 +408,7 @@ export default function App() {
                   团队管理
                 </button>
               )}
+              <CoffeeButton onClick={() => setCoffeeOpen(true)} />
             </nav>
           </div>
 
@@ -802,6 +805,8 @@ export default function App() {
         account={drawerAccount}
         onClose={() => setDrawerAccount(null)}
       />
+
+      <CoffeeSupport open={coffeeOpen} onClose={() => setCoffeeOpen(false)} />
     </div>
   );
 }

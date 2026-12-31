@@ -1,6 +1,6 @@
 [package]
 name = "workbuddy-auto-desktop"
-version = "1.0.1"
+version = "1.0.0"
 description = "WorkBuddy 多账号看板桌面端"
 edition = "2021"
 

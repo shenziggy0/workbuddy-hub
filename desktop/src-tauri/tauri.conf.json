@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "WorkBuddy Auto",
-  "version": "1.0.1",
+  "version": "1.0.0",
   "identifier": "com.shenziggy.workbuddy-auto",
   "build": {
     "frontendDist": "../../frontend/dist",
