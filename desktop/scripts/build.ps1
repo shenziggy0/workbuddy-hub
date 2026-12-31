@@ -16,5 +16,6 @@ if (-not (Test-Path "node_modules")) {
   npm ci --no-audit --no-fund
 }
 npx tauri build --config src-tauri/tauri.bundle.conf.json --bundles nsis
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "产物目录：$(Join-Path $DesktopDir 'src-tauri/target/release/bundle')"

@@ -91,6 +91,7 @@ fn main() {
         .expect("启动桌面应用失败");
 
     app.run(|app, event| match event {
+        #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show_main_window(app),
         RunEvent::Exit => app.state::<Sidecar>().stop(),
         _ => {}
