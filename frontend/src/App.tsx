@@ -25,6 +25,7 @@ import {
   initDesktop,
   isDesktop,
   nativeMessage,
+  restartLocalSidecar,
   saveDesktopConfig,
   subscribeDesktopEvents,
   syncTrayMenu,
@@ -75,6 +76,7 @@ export default function App() {
 
   // 以下状态仅桌面端使用
   const [bootError, setBootError] = useState<string | null>(null);
+  const [sidecarError, setSidecarError] = useState<string | null>(null);
   const [desktopConfig, setDesktopConfig] = useState<DesktopConfig | null>(null);
   const [clients, setClients] = useState<LocalClientsStatus | null>(null);
   const [clientBusy, setClientBusy] = useState(false);
@@ -209,9 +211,25 @@ export default function App() {
     if (!isDesktop) return;
     return subscribeDesktopEvents({
       onTrayAction: (action) => void desktopHandlers.current.handleTrayAction(action),
-      onSidecarRestarted: () => void desktopHandlers.current.loadDashboard().catch(() => {}),
+      onSidecarRestarted: () => {
+        setSidecarError(null);
+        void desktopHandlers.current.loadDashboard().catch(() => {});
+      },
+      onSidecarGaveUp: (message) => setSidecarError(message),
     });
   }, []);
+
+  const retrySidecar = async () => {
+    try {
+      await restartLocalSidecar();
+      const cfg = await initDesktop();
+      setDesktopConfig(cfg);
+      setSidecarError(null);
+      await loadDashboard();
+    } catch (err) {
+      setSidecarError(errorText(err, "本地服务重启失败"));
+    }
+  };
 
   const switchToLocalMode = async () => {
     if (!desktopConfig) return;
@@ -417,6 +435,18 @@ export default function App() {
       </header>
 
       <main className="flex-1 max-w-[1080px] w-full mx-auto px-5 py-8 sm:py-10">
+        {sidecarError && (
+          <div className="aw-card p-4 mb-6 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-[13px]">{sidecarError}</p>
+            <button
+              type="button"
+              onClick={() => void retrySidecar()}
+              className="aw-pill-primary px-4 py-1.5 text-[12px] font-medium"
+            >
+              重试本地服务
+            </button>
+          </div>
+        )}
         {tab === "settings" && desktopConfig && (
           <DesktopSettings config={desktopConfig} onSaved={setDesktopConfig} />
         )}

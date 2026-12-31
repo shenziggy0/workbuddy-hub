@@ -2,7 +2,7 @@
 
 集中托管多个 WorkBuddy 账号：每天自动签到、自动完成「派猫猫旅行」闭环，并把结果推送到你的消息渠道。提供三种使用方式：
 
-- **macOS 桌面端**：内置后端，打开即用，可一键切换本机 WorkBuddy / CodeBuddy 的登录账号。
+- **桌面端（macOS / Windows）**：内置后端，打开即用，可一键切换本机 WorkBuddy / CodeBuddy 的登录账号。
 - **Docker 部署**：在自己的服务器上运行，多人共用，各自只看得到自己的账号。
 - **本地开发**：前后端热重载，适合改代码。
 
@@ -19,25 +19,36 @@
 - **消息推送**：支持飞书、钉钉、企业微信、Telegram、Bark 和通用 Webhook。每天推送签到汇总，凭证失效时告警一次。
 - **安全存储**：账号凭证和推送密钥用 Fernet 加密后存入 SQLite，界面上只显示脱敏后的内容。
 
-## macOS 桌面端
+## 桌面端
 
 ### 安装
 
-1. 从 [Releases](https://github.com/shenziggy0/workbuddy-hub/releases) 下载最新的 `.dmg`，打开后把 **WorkBuddy Auto** 拖进「应用程序」。
+从 [Releases](https://github.com/shenziggy0/workbuddy-hub/releases) 下载对应系统的安装包。
+
+**macOS**
+
+1. 下载 `.dmg`，打开后把 **WorkBuddy Auto** 拖进「应用程序」。
 2. 安装包仅支持 Apple Silicon（M 系列芯片），且未经 Apple 公证。首次打开若提示无法验证开发者，请到「系统设置 → 隐私与安全性」，点击「仍要打开」。
+
+**Windows**
+
+1. 下载 `.exe` 安装包并运行。若 SmartScreen 提示未知发布者，选择「更多信息」→「仍要运行」。
+2. 需要 Windows 10 或更高版本，以及系统自带的 WebView2（Windows 11 通常已预装）。
 
 也可以自己构建，见下文「从源码构建桌面端」。
 
 ### 使用
 
-- 打开后自动启动内置后端并直接进入看板，不需要登录。数据保存在 `~/Library/Application Support/workbuddy-auto/`。
-- 关闭窗口后应用留在菜单栏，定时签到继续运行。菜单栏里可以：
+- 打开后自动启动内置后端并直接进入看板，不需要登录。数据保存在：
+  - macOS：`~/Library/Application Support/workbuddy-auto/`
+  - Windows：`%APPDATA%\workbuddy-auto\`
+- 关闭窗口后应用留在托盘，定时签到继续运行。托盘菜单里可以：
   - 查看本机 WorkBuddy 和 CodeBuddy 当前登录的账号
   - 一键切换账号
   - 给全部账号签到
   - 重新打开主窗口
   - 彻底退出（同时关闭内置后端）
-- 在「推送与调度 → 桌面端」可以开启开机自启（启动后只驻留菜单栏）。
+- 在「推送与调度 → 桌面端」可以开启开机自启（启动后只驻留托盘）。
 
 ### 本机切号
 
@@ -46,7 +57,8 @@
 - 只有 RT 账号可以切换。网页会话账号没有 Refresh Token，按钮会置灰。
 - WorkBuddy 正在运行时，默认先弹窗确认，然后依次退出、写入、重新打开。开启「切号时直接重启 WorkBuddy，不再确认」后不再弹窗。
 - CodeBuddy 不需要重启，新开一个会话后生效。
-- 每次切换前会把原来的登录文件备份为同目录下的 `.workbuddy-auto.bak`，权限为 `0600`。出问题时点击「恢复上次备份」即可还原。
+- 每次切换前会把原来的登录文件备份为同目录下的 `.workbuddy-auto.bak`。macOS 上权限为 `0600`。出问题时点击「恢复上次备份」即可还原。
+- 导入本机账号时会刷新令牌，并把新令牌写回该客户端，避免看板和客户端各拿一份旧登录态。
 
 > 切号会刷新该账号的令牌。如果 WorkBuddy 或 CodeBuddy 当前登录的正是这个账号，客户端可能需要重新登录。
 
@@ -60,7 +72,7 @@
 在「推送与调度 → 桌面端」选择「远端服务器」，填写服务器地址并登录，即可在桌面端管理服务器上的账号，同时照常切换本机客户端。
 
 - 地址必须是 `https://`，只有 `127.0.0.1` 等本机地址可以用 `http://`。
-- 服务器需要设置 `CORS_ORIGINS=tauri://localhost`，仓库里的 `docker-compose.yml` 已经默认设置。
+- 服务器需要放行桌面端来源。仓库里的 `docker-compose.yml` 已默认设置 `CORS_ORIGINS=tauri://localhost,http://tauri.localhost,https://tauri.localhost`。
 - 远端模式下，本机的定时签到会暂停，由服务器负责。
 
 ## Docker 部署
@@ -91,13 +103,21 @@ docker compose up -d --build
 
 ## 从源码构建桌面端
 
-需要 Node.js 22、Python 3.12、Rust（stable）和 Xcode 命令行工具。
+macOS 需要 Node.js 22、Python 3.12、Rust（stable）和 Xcode 命令行工具：
 
 ```bash
 ./desktop/scripts/build.sh
 ```
 
 脚本会依次打包后端、构建前端，再生成 `.app` 和 `.dmg`，产物在 `desktop/src-tauri/target/release/bundle/`。
+
+Windows 需要 Node.js 22、Python 3.12、Rust（stable）和 Visual Studio Build Tools：
+
+```powershell
+./desktop/scripts/build.ps1
+```
+
+产物是 NSIS 安装包，同样位于 `desktop/src-tauri/target/release/bundle/`。
 
 开发调试用 `./desktop/scripts/dev.sh`，它会直连本地的后端和前端开发服务器，不需要先打包。
 
@@ -114,7 +134,7 @@ docker compose up -d --build
 | `SCHEDULER_ENABLED` | `true` | 是否开启定时签到和旅行检查 |
 | `SCHEDULER_POLL_SECONDS` | `30` | 定时任务的检查间隔（秒） |
 | `TZ` | `Asia/Shanghai` | 签到时间所用的时区 |
-| `CORS_ORIGINS` | 空 | 允许跨域访问的来源，逗号分隔；桌面端连接服务器时需要 `tauri://localhost` |
+| `CORS_ORIGINS` | 空 | 允许跨域访问的来源，逗号分隔；桌面端连接服务器时需要 `tauri://localhost,http://tauri.localhost,https://tauri.localhost` |
 | `LOCAL_AUTO_LOGIN` | `false` | 桌面端本地模式的免登录开关，只接受来自本机的请求。服务器上请保持关闭 |
 
 ## 测试

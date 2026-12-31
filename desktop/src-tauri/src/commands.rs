@@ -188,6 +188,10 @@ pub fn switch_local_client_account(
     let path = paths::auth_file(target);
     // 先退出再备份：WorkBuddy 退出时可能刷新登录态，这样备份到的才是最新内容
     let (backup, restarted) = with_client_stopped(target, || auth_file::switch_account(&path, &bundle, target))?;
+    if target == Target::Workbuddy && restarted {
+        // 客户端重新打开后会把明文令牌加密写回；等不到也不回滚，避免把已切过去的账号撤掉
+        let _ = auth_file::wait_until_encrypted(&path, std::time::Duration::from_secs(12));
+    }
 
     let account = bundle.account.as_ref();
     let field = |key: &str| account?.get(key)?.as_str().map(str::to_owned);
@@ -206,6 +210,22 @@ pub fn switch_local_client_account(
         backup_path: backup.map(|p| p.display().to_string()),
         active_nickname: nickname,
     })
+}
+
+#[tauri::command(async)]
+pub fn write_local_client_tokens(
+    lock: State<SwitchLock>,
+    target: Target,
+    access_token: String,
+    refresh_token: String,
+) -> Result<(), String> {
+    let _guard = lock.0.lock().unwrap();
+    auth_file::write_tokens(&paths::auth_file(target), &access_token, &refresh_token)
+}
+
+#[tauri::command(async)]
+pub fn restart_local_sidecar(app: AppHandle) -> Result<String, String> {
+    app_sidecar(&app).ensure_started(&app)
 }
 
 #[tauri::command(async)]
@@ -278,9 +298,29 @@ pub fn open_external(url: String) -> Result<(), String> {
     if parsed.scheme() != "https" {
         return Err("仅支持打开 https 链接".to_string());
     }
-    std::process::Command::new("/usr/bin/open")
-        .arg(parsed.as_str())
-        .status()
+    open_in_browser(parsed.as_str())
+}
+
+fn open_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        cmd.arg(url);
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", url]);
+        cmd
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut cmd = {
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(url);
+        cmd
+    };
+    cmd.status()
         .map(|_| ())
         .map_err(|e| format!("打开浏览器失败：{e}"))
 }

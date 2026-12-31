@@ -26,6 +26,7 @@ from ..wb_protocol import (
     exchange_refresh_token_full,
     fetch_local_account_meta,
     mask_credential_summary,
+    parse_rt_input,
     poll_plugin_oauth,
     start_plugin_oauth,
     token_subject,
@@ -76,6 +77,38 @@ def _meta_uid(meta: Any) -> str | None:
     return str(uid) if uid else None
 
 
+def _cred_uid(cred: dict[str, Any]) -> str | None:
+    """账号归属：优先导入资料里的 uid，否则读 RT 的 sub。OAuth/粘贴入库没有资料。"""
+    return _meta_uid(cred.get("local_account_meta")) or token_subject(str(cred.get("rt") or ""))
+
+
+def _rt_uid(raw_credential: str, meta: Any = None) -> str | None:
+    uid = _meta_uid(meta)
+    if uid:
+        return uid
+    try:
+        return token_subject(parse_rt_input(raw_credential)["rt"])
+    except ValueError:
+        return None
+
+
+def _pop_access_token(cred: dict[str, Any]) -> str | None:
+    token = cred.pop("_access_token", None)
+    return str(token) if token else None
+
+
+def _account_payload(
+    row: Any,
+    settings: Settings,
+    *,
+    client_sync: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    payload = serialize_account_row(row, tz=settings.tz)
+    if client_sync:
+        payload["client_sync"] = client_sync
+    return payload
+
+
 def _load_credential(row: Any, settings: Settings) -> dict[str, Any]:
     """解密已存凭据；密钥不匹配等无法解密的情况按空凭据处理，允许用户重新录入覆盖。"""
     try:
@@ -92,7 +125,7 @@ def _find_account_by_uid(settings: Settings, user_id: int, uid: str) -> int | No
             (user_id,),
         ).fetchall()
     for row in rows:
-        if _meta_uid(_load_credential(row, settings).get("local_account_meta")) == uid:
+        if _cred_uid(_load_credential(row, settings)) == uid:
             return row["id"]
     return None
 
@@ -192,23 +225,64 @@ async def oauth_poll(
     else:
         return {"status": "failed", "message": "授权响应缺少有效令牌"}
 
-    try:
-        cred, snapshot = await asyncio.to_thread(validate_and_probe, channel, raw_cred, settings.tz)
-    except Exception as exc:
-        return {"status": "failed", "message": f"授权成功但校验账号失败：{exc}"}
+    async def probe_and_pack():
+        try:
+            cred, snapshot = await asyncio.to_thread(validate_and_probe, channel, raw_cred, settings.tz)
+        except Exception as exc:
+            return None, {"status": "failed", "message": f"授权成功但校验账号失败：{exc}"}
+        _pop_access_token(cred)
+        packed = {
+            "cred_enc": encrypt_json(cred, settings.secret_key),
+            "masked": mask_credential_summary(channel, cred),
+            "snapshot": snapshot,
+            "next_travel": compute_next_travel_check(body.travel_auto, snapshot),
+            "uid": _cred_uid(cred) if channel == "rt" else None,
+        }
+        return packed, None
 
-    cred_enc = encrypt_json(cred, settings.secret_key)
-    masked = mask_credential_summary(channel, cred)
-    next_travel = compute_next_travel_check(body.travel_auto, snapshot)
+    existing_id = body.update_account_id
+    if existing_id:
+        async with account_lock(existing_id):
+            packed, err = await probe_and_pack()
+            if err:
+                return err
+            return _oauth_store_account(settings, user, existing_id, body, channel, packed, preserve_alias=False)
 
+    packed, err = await probe_and_pack()
+    if err:
+        return err
+    if packed["uid"]:
+        existing_id = _find_account_by_uid(settings, user["id"], packed["uid"])
+        if existing_id:
+            async with account_lock(existing_id):
+                packed, err = await probe_and_pack()
+                if err:
+                    return err
+                return _oauth_store_account(
+                    settings, user, existing_id, body, channel, packed, preserve_alias=True
+                )
+    return _oauth_store_account(settings, user, None, body, channel, packed, preserve_alias=False)
+
+
+def _oauth_store_account(
+    settings: Settings,
+    user: dict,
+    existing_id: int | None,
+    body: OAuthPollReq,
+    channel: str,
+    packed: dict[str, Any],
+    preserve_alias: bool,
+):
     with get_conn(settings.db_path) as conn:
-        if body.update_account_id:
+        if existing_id:
             existing = conn.execute(
-                "SELECT id FROM wb_accounts WHERE id = ? AND user_id = ?",
-                (body.update_account_id, user["id"]),
+                "SELECT id, alias, group_tag FROM wb_accounts WHERE id = ? AND user_id = ?",
+                (existing_id, user["id"]),
             ).fetchone()
             if existing is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="账号不存在")
+            alias = existing["alias"] if preserve_alias else body.alias.strip()
+            group_tag = existing["group_tag"] if preserve_alias else body.group_tag.strip()
             conn.execute(
                 """
                 UPDATE wb_accounts
@@ -219,20 +293,20 @@ async def oauth_poll(
                 WHERE id = ? AND user_id = ?
                 """,
                 (
-                    body.alias.strip(),
-                    body.group_tag.strip(),
+                    alias,
+                    group_tag,
                     channel,
-                    cred_enc,
-                    masked,
+                    packed["cred_enc"],
+                    packed["masked"],
                     1 if body.travel_auto else 0,
                     body.preferred_location_id,
-                    json.dumps(snapshot, ensure_ascii=False),
-                    next_travel,
-                    body.update_account_id,
+                    json.dumps(packed["snapshot"], ensure_ascii=False),
+                    packed["next_travel"],
+                    existing_id,
                     user["id"],
                 ),
             )
-            acc_id = body.update_account_id
+            acc_id = existing_id
         else:
             cur = conn.execute(
                 """
@@ -247,12 +321,12 @@ async def oauth_poll(
                     body.alias.strip(),
                     body.group_tag.strip(),
                     channel,
-                    cred_enc,
-                    masked,
+                    packed["cred_enc"],
+                    packed["masked"],
                     1 if body.travel_auto else 0,
                     body.preferred_location_id,
-                    json.dumps(snapshot, ensure_ascii=False),
-                    next_travel,
+                    json.dumps(packed["snapshot"], ensure_ascii=False),
+                    packed["next_travel"],
                 ),
             )
             acc_id = cur.lastrowid
@@ -289,7 +363,7 @@ async def create_account(
     user: dict = Depends(get_current_user),
     settings: Settings = Depends(get_app_settings),
 ):
-    uid = _meta_uid(body.local_account_meta) if body.auth_channel == "rt" else None
+    uid = _rt_uid(body.raw_credential, body.local_account_meta) if body.auth_channel == "rt" else None
     if uid:
         existing_id = _find_account_by_uid(settings, user["id"], uid)
         if existing_id is not None:
@@ -307,8 +381,20 @@ async def create_account(
         )
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    access_token = _pop_access_token(cred)
     if body.auth_channel == "rt" and body.local_account_meta:
         cred["local_account_meta"] = body.local_account_meta
+    if body.auth_channel == "rt":
+        uid = uid or _cred_uid(cred)
+        if uid:
+            existing_id = _find_account_by_uid(settings, user["id"], uid)
+            if existing_id is not None:
+                return await update_account(
+                    existing_id,
+                    UpdateAccountReq(raw_credential=body.raw_credential, local_account_meta=body.local_account_meta),
+                    user,
+                    settings,
+                )
 
     cred_enc = encrypt_json(cred, settings.secret_key)
     masked = mask_credential_summary(body.auth_channel, cred)
@@ -338,7 +424,10 @@ async def create_account(
         )
         new_id = cur.lastrowid
         row = conn.execute("SELECT * FROM wb_accounts WHERE id = ?", (new_id,)).fetchone()
-    return serialize_account_row(row, tz=settings.tz)
+    client_sync = None
+    if body.local_account_meta and access_token:
+        client_sync = {"accessToken": access_token, "refreshToken": str(cred.get("rt") or "")}
+    return _account_payload(row, settings, client_sync=client_sync)
 
 
 @router.patch("/api/accounts/{account_id}")
@@ -347,6 +436,19 @@ async def update_account(
     body: UpdateAccountReq,
     user: dict = Depends(get_current_user),
     settings: Settings = Depends(get_app_settings),
+):
+    # 刷新或改写 RT 时与签到、切号共用同一把锁，避免后写库的一方盖掉刚轮换的令牌
+    if body.raw_credential is not None or body.local_account_meta is not None:
+        async with account_lock(account_id):
+            return await _update_account_locked(account_id, body, user, settings)
+    return await _update_account_locked(account_id, body, user, settings)
+
+
+async def _update_account_locked(
+    account_id: int,
+    body: UpdateAccountReq,
+    user: dict,
+    settings: Settings,
 ):
     with get_conn(settings.db_path) as conn:
         row = conn.execute(
@@ -357,6 +459,7 @@ async def update_account(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="账号不存在")
 
     updates: dict = {}
+    client_sync = None
     if body.alias is not None:
         updates["alias"] = body.alias.strip()
     if body.group_tag is not None:
@@ -377,6 +480,7 @@ async def update_account(
             )
         except Exception as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        access_token = _pop_access_token(cred)
         if row["auth_channel"] == "rt":
             meta = body.local_account_meta
             if meta is None:
@@ -386,6 +490,8 @@ async def update_account(
                     meta = kept
             if meta:
                 cred["local_account_meta"] = meta
+            if body.local_account_meta and access_token:
+                client_sync = {"accessToken": access_token, "refreshToken": str(cred.get("rt") or "")}
         updates["credential_enc"] = encrypt_json(cred, settings.secret_key)
         updates["credential_masked"] = mask_credential_summary(row["auth_channel"], cred)
         updates["health_status"] = "healthy"
@@ -415,7 +521,7 @@ async def update_account(
 
     with get_conn(settings.db_path) as conn:
         fresh = conn.execute("SELECT * FROM wb_accounts WHERE id = ?", (account_id,)).fetchone()
-    return serialize_account_row(fresh, tz=settings.tz)
+    return _account_payload(fresh, settings, client_sync=client_sync)
 
 
 def _expires_at_ms(now_ms: int, seconds: Any) -> int | None:

@@ -29,7 +29,7 @@ async function send(path: string, options: RequestInit): Promise<Response> {
     throw new Error(
       isLocalMode()
         ? "本地服务暂时不可用，请稍后重试"
-        : "无法连接远端服务器。请检查地址，并确认服务端已设置 CORS_ORIGINS=tauri://localhost"
+        : "无法连接远端服务器。请检查地址，并确认服务端已放行桌面端来源"
     );
   }
 }

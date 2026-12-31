@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -28,20 +29,42 @@ struct State {
     running: Option<Running>,
 }
 
-#[derive(Default)]
-pub struct Sidecar(Mutex<State>);
+pub struct Sidecar {
+    state: Mutex<State>,
+    failures: AtomicU32,
+    gave_up: AtomicBool,
+}
+
+impl Default for Sidecar {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            failures: AtomicU32::new(0),
+            gave_up: AtomicBool::new(false),
+        }
+    }
+}
 
 /// 开发模式直连已启动的 uvicorn，不拉起打包后的 Sidecar。
 fn dev_api_base() -> Option<String> {
     std::env::var("WB_DESKTOP_API_BASE").ok().filter(|s| !s.is_empty())
 }
 
+fn sidecar_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "wb-sidecar.exe"
+    } else {
+        "wb-sidecar"
+    }
+}
+
 fn executable(app: &AppHandle) -> Result<PathBuf, String> {
     let path = app
         .path()
         .resource_dir()
-        .map_err(|e| format!("无法定位应用资源，请把应用移到「应用程序」文件夹后重新打开（{e}）"))?
-        .join("sidecar/wb-sidecar");
+        .map_err(|e| format!("无法定位应用资源，请重新安装应用（{e}）"))?
+        .join("sidecar")
+        .join(sidecar_exe_name());
     if !path.is_file() {
         return Err("未找到本地服务程序，请重新安装应用".to_string());
     }
@@ -53,10 +76,19 @@ fn spawn(app: &AppHandle) -> Result<Running, String> {
     fs::create_dir_all(&data_dir).map_err(|e| format!("创建数据目录失败：{e}"))?;
     let log = File::create(data_dir.join("sidecar.log")).map_err(|e| format!("创建日志文件失败：{e}"))?;
 
-    let mut child = Command::new(executable(app)?)
+    let mut command = Command::new(executable(app)?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command
         .env("DATA_DIR", &data_dir)
         .env("LOCAL_AUTO_LOGIN", "true")
-        .env("CORS_ORIGINS", "tauri://localhost,http://tauri.localhost")
+        .env(
+            "CORS_ORIGINS",
+            "tauri://localhost,http://tauri.localhost,https://tauri.localhost",
+        )
         // 避免用户终端里的同名变量把本地数据指向别处
         .env_remove("DB_PATH")
         .env_remove("APP_SECRET_KEY")
@@ -94,7 +126,7 @@ impl Sidecar {
         if let Some(base) = dev_api_base() {
             return Ok(base);
         }
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         state.wanted = true;
         if let Some(running) = state.running.as_mut() {
             if matches!(running.child.try_wait(), Ok(None)) {
@@ -105,11 +137,13 @@ impl Sidecar {
         let running = spawn(app)?;
         let base = running.base.clone();
         state.running = Some(running);
+        self.failures.store(0, Ordering::SeqCst);
+        self.gave_up.store(false, Ordering::SeqCst);
         Ok(base)
     }
 
     pub fn stop(&self) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         state.wanted = false;
         let Some(Running { mut child, stdin, .. }) = state.running.take() else {
             return;
@@ -128,7 +162,7 @@ impl Sidecar {
 
     /// 应当运行却已退出时返回 true。
     fn crashed(&self) -> bool {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         state.wanted
             && match state.running.as_mut() {
                 Some(running) => !matches!(running.child.try_wait(), Ok(None)),
@@ -140,15 +174,23 @@ impl Sidecar {
 /// 后台守护：Sidecar 意外退出时自动重启，避免定时签到静默中断。
 pub fn spawn_monitor(app: AppHandle) {
     std::thread::spawn(move || {
-        let mut failures = 0;
         loop {
             std::thread::sleep(MONITOR_INTERVAL);
             let sidecar = app.state::<Sidecar>();
             if !sidecar.crashed() {
-                failures = 0;
+                sidecar.failures.store(0, Ordering::SeqCst);
                 continue;
             }
-            if failures >= MAX_RESTARTS {
+            if sidecar.gave_up.load(Ordering::SeqCst) {
+                continue;
+            }
+            let failures = sidecar.failures.fetch_add(1, Ordering::SeqCst) + 1;
+            if failures > MAX_RESTARTS {
+                sidecar.gave_up.store(true, Ordering::SeqCst);
+                let _ = app.emit(
+                    "sidecar-gave-up",
+                    "本地服务连续重启失败，定时签到已暂停。请点击重试重新启动。",
+                );
                 continue;
             }
             match sidecar.ensure_started(&app) {
@@ -157,7 +199,6 @@ pub fn spawn_monitor(app: AppHandle) {
                 }
                 Err(e) => eprintln!("重启本地服务失败：{e}"),
             }
-            failures += 1;
         }
     });
 }

@@ -14,13 +14,16 @@ use commands::{ConfigState, SwitchLock};
 use config::{DesktopConfig, Mode};
 use sidecar::Sidecar;
 use std::sync::Mutex;
-use tauri::{ActivationPolicy, AppHandle, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
+#[cfg(target_os = "macos")]
+use tauri::ActivationPolicy;
 
 /// 开机自启时附带的参数：只驻留菜单栏，不弹出主窗口。
 const AUTOSTART_ARG: &str = "--autostart";
 
 pub fn show_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
     let _ = app.set_activation_policy(ActivationPolicy::Regular);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -44,7 +47,9 @@ fn main() {
             commands::get_local_clients_status,
             commands::read_local_client_credential,
             commands::switch_local_client_account,
+            commands::write_local_client_tokens,
             commands::rollback_local_client_auth,
+            commands::restart_local_sidecar,
             commands::sync_tray_menu,
             commands::native_confirm,
             commands::native_message,
@@ -56,6 +61,7 @@ fn main() {
             tray::create(&handle, &commands::current_names(&config))?;
 
             if std::env::args().any(|arg| arg == AUTOSTART_ARG) {
+                #[cfg(target_os = "macos")]
                 app.set_activation_policy(ActivationPolicy::Accessory);
             } else {
                 show_main_window(&handle);
@@ -77,6 +83,7 @@ fn main() {
                 // 关窗只隐藏到菜单栏，后台签到继续运行
                 api.prevent_close();
                 let _ = window.hide();
+                #[cfg(target_os = "macos")]
                 let _ = window.app_handle().set_activation_policy(ActivationPolicy::Accessory);
             }
         })

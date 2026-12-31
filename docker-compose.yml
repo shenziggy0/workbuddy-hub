@@ -10,7 +10,7 @@ services:
       - DATA_DIR=/app/data
       - SCHEDULER_ENABLED=true
       # 允许桌面端以「远端服务器」模式连接；不使用桌面端可删除
-      - CORS_ORIGINS=tauri://localhost
+      - CORS_ORIGINS=tauri://localhost,http://tauri.localhost,https://tauri.localhost
       # 建议生产环境显式指定固定密钥；未指定时首次启动会自动持久化到 /app/data/.secret_key
       # - APP_SECRET_KEY=replace-with-a-strong-secret-key
     volumes:

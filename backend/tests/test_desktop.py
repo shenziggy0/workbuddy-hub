@@ -182,6 +182,84 @@ def test_import_with_meta_is_encrypted_and_deduplicated(tmp_path: Path, upstream
     assert b"13800000000" not in cfg.db_path.read_bytes()
 
 
+def test_import_deduplicates_account_added_without_meta(tmp_path: Path, upstream):
+    """官方登录或粘贴 RT 入库时没有 local_account_meta，再导入同一 uid 不得另开一条。"""
+    cfg = _make_settings(tmp_path)
+    _seed(cfg, {"rt": RT_OLD})
+    meta = {"account": {"uid": UID, "nickname": "本机昵称"}}
+    payload = {"alias": "本机号", "auth_channel": "rt", "raw_credential": RT_OLD, "local_account_meta": meta}
+    with TestClient(create_app(cfg)) as client:
+        imported = client.post("/api/accounts", headers=_hdr(cfg), json=payload)
+        assert imported.status_code == 200, imported.text
+        assert imported.json()["id"] == 1
+        assert imported.json()["alias"] == "主号"
+        items = client.get("/api/accounts", headers=_hdr(cfg)).json()["items"]
+        assert [item["id"] for item in items] == [1]
+    stored = _stored_cred(cfg)
+    assert stored["local_account_meta"]["account"]["uid"] == UID
+
+
+def test_local_import_returns_rotated_tokens_for_client_writeback(tmp_path: Path, upstream):
+    """导入会刷新 RT；响应必须带回新令牌，供桌面端写回本机客户端。列表接口仍不得返回令牌。"""
+    cfg = _make_settings(tmp_path)
+    _seed(cfg, {"mode": "cookie", "value": "session=1"}, channel="web")
+    payload = {
+        "alias": "本机号",
+        "auth_channel": "rt",
+        "raw_credential": RT_OLD,
+        "local_account_meta": {"account": {"uid": UID, "nickname": "昵称"}},
+    }
+    with TestClient(create_app(cfg)) as client:
+        created = client.post("/api/accounts", headers=_hdr(cfg), json=payload)
+        assert created.status_code == 200, created.text
+        body = created.json()
+        assert body["client_sync"]["refreshToken"] == RT_NEW
+        assert body["client_sync"]["accessToken"] == AT
+        listed = client.get("/api/accounts", headers=_hdr(cfg)).json()["items"]
+        assert all("client_sync" not in item for item in listed)
+        pasted = client.post(
+            "/api/accounts",
+            headers=_hdr(cfg),
+            json={"alias": "粘贴号", "auth_channel": "rt", "raw_credential": RT_OLD},
+        )
+        assert pasted.status_code == 200, pasted.text
+        assert "client_sync" not in pasted.json()
+        created_id = body["id"]
+    with sqlite3.connect(cfg.db_path) as conn:
+        enc = conn.execute("SELECT credential_enc FROM wb_accounts WHERE id = ?", (created_id,)).fetchone()[0]
+    assert decrypt_json(enc, cfg.secret_key)["rt"] == RT_NEW
+
+
+def test_credential_update_waits_for_account_lock(tmp_path: Path, upstream):
+    """切号占用账号锁期间，更新凭证必须等待，不能把刚轮换的 RT 盖掉。"""
+    import asyncio
+
+    from app.services.runner import account_lock
+
+    cfg = _make_settings(tmp_path)
+    _seed(cfg, {"rt": RT_OLD})
+
+    async def scenario():
+        lock = account_lock(1)
+        await lock.acquire()
+        task = asyncio.create_task(
+            accounts_router.update_account(
+                1,
+                accounts_router.UpdateAccountReq(raw_credential=RT_OLD),
+                {"id": 1},
+                cfg,
+            )
+        )
+        await asyncio.sleep(0.2)
+        assert not task.done()
+        lock.release()
+        result = await task
+        assert result["id"] == 1
+
+    asyncio.run(scenario())
+    assert _stored_cred(cfg)["rt"] == RT_NEW
+
+
 def test_scheduled_run_keeps_account_meta(tmp_path: Path, upstream):
     """签到任务轮换 RT 时不能丢掉导入时保存的账号资料。"""
     import asyncio

@@ -83,6 +83,22 @@ export function writeLocalClientAccount(
   );
 }
 
+export function writeLocalClientTokens(
+  target: ClientTarget,
+  accessToken: string,
+  refreshToken: string
+) {
+  return invoke("write_local_client_tokens", {
+    target,
+    accessToken,
+    refreshToken,
+  });
+}
+
+export function restartLocalSidecar(): Promise<string> {
+  return invoke("restart_local_sidecar");
+}
+
 export function rollbackLocalClient(target: ClientTarget) {
   return invoke<{ restarted: boolean }>("rollback_local_client_auth", { target });
 }
@@ -101,6 +117,7 @@ export type TrayAction =
 export function subscribeDesktopEvents(handlers: {
   onTrayAction: (action: TrayAction) => void;
   onSidecarRestarted: () => void;
+  onSidecarGaveUp: (message: string) => void;
 }): () => void {
   const subscriptions = [
     listen<TrayAction>("tray-action", (e) => handlers.onTrayAction(e.payload)),
@@ -109,6 +126,7 @@ export function subscribeDesktopEvents(handlers: {
       if (config) config = { ...config, local_api_base: e.payload };
       handlers.onSidecarRestarted();
     }),
+    listen<string>("sidecar-gave-up", (e) => handlers.onSidecarGaveUp(e.payload)),
   ];
   return () => subscriptions.forEach((s) => s.then((unlisten) => unlisten()));
 }

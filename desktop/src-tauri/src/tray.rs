@@ -76,9 +76,13 @@ fn on_menu_event(app: &AppHandle, id: &str) {
 }
 
 pub fn create(app: &AppHandle, names: &CurrentNames) -> tauri::Result<()> {
-    TrayIconBuilder::with_id(TRAY_ID)
-        .icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
-        .tooltip("WorkBuddy Auto")
+    let icon = Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+    let builder = TrayIconBuilder::with_id(TRAY_ID).tooltip("WorkBuddy Auto");
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.icon(icon);
+    builder
         .menu(&build_menu(app, &[], names)?)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| on_menu_event(app, event.id().as_ref()))

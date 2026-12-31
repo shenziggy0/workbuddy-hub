@@ -5,8 +5,13 @@ import {
   readLocalClientCredential,
   rollbackLocalClient,
   writeLocalClientAccount,
+  writeLocalClientTokens,
 } from "./desktop";
 import { CLIENT_LABEL, type ClientTarget, type DesktopAuthBundle, type WbAccount } from "./types";
+
+interface ImportedAccount extends WbAccount {
+  client_sync?: { accessToken: string; refreshToken: string };
+}
 
 /** 仅 WorkBuddy 需要退出重启；用户取消时返回 null。 */
 async function confirmRestart(
@@ -44,12 +49,20 @@ export async function switchLocalClient(
     `/api/accounts/${account.id}/desktop-auth-bundle`,
     { method: "POST" }
   );
+  const restart = confirmed.wasRunning || autoRestart;
   try {
-    const res = await writeLocalClientAccount(target, bundle, confirmed.wasRunning || autoRestart);
+    const res = await writeLocalClientAccount(target, bundle, restart);
     return `${CLIENT_LABEL[target]} 已切换到「${account.alias}」。${effectHint(target, confirmed.wasRunning, res.restarted)}`;
   } catch (err) {
     if (err === "WORKBUDDY_RUNNING") throw new Error("WorkBuddy 刚刚启动，请重新点击切换");
-    throw err;
+    // 认证包已经轮换 RT，写入失败时再试一次，避免客户端继续拿旧令牌
+    try {
+      const res = await writeLocalClientAccount(target, bundle, restart);
+      return `${CLIENT_LABEL[target]} 已切换到「${account.alias}」。${effectHint(target, confirmed.wasRunning, res.restarted)}`;
+    } catch (retryErr) {
+      if (retryErr === "WORKBUDDY_RUNNING") throw new Error("WorkBuddy 刚刚启动，请重新点击切换");
+      throw retryErr;
+    }
   }
 }
 
@@ -66,7 +79,7 @@ export async function rollbackClient(target: ClientTarget): Promise<string | nul
 
 export async function importLocalClient(target: ClientTarget): Promise<string> {
   const cred = await readLocalClientCredential(target);
-  const account = await apiRequest<WbAccount>("/api/accounts", {
+  const account = await apiRequest<ImportedAccount>("/api/accounts", {
     method: "POST",
     body: JSON.stringify({
       alias: cred.suggested_alias.slice(0, 64),
@@ -75,6 +88,9 @@ export async function importLocalClient(target: ClientTarget): Promise<string> {
       local_account_meta: cred.local_account_meta,
     }),
   });
+  if (account.client_sync) {
+    await writeLocalClientTokens(target, account.client_sync.accessToken, account.client_sync.refreshToken);
+  }
   return `已导入本机 ${CLIENT_LABEL[target]} 账号「${account.alias}」。`;
 }
 

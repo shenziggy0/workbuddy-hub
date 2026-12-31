@@ -9,7 +9,7 @@ interface DesktopSettingsProps {
 }
 
 const MODES = [
-  { value: "local", label: "本地模式", hint: "数据保存在这台 Mac，应用常驻菜单栏时自动签到。" },
+  { value: "local", label: "本地模式", hint: "数据保存在这台电脑，应用常驻托盘时自动签到。" },
   { value: "remote", label: "远端服务器", hint: "连接你部署的 workbuddy-auto，本机的定时签到会停止。" },
 ] as const;
 
@@ -78,7 +78,7 @@ export const DesktopSettings: React.FC<DesktopSettingsProps> = ({ config, onSave
             htmlFor="desktop-remote-url"
             className="block text-[12px] font-medium text-[var(--aw-ink-secondary)] mb-1.5"
           >
-            服务器地址（需 HTTPS，且服务端已设置 CORS_ORIGINS=tauri://localhost）
+            服务器地址（需 HTTPS，且服务端已放行桌面端来源）
           </label>
           <input
             id="desktop-remote-url"
@@ -112,7 +112,7 @@ export const DesktopSettings: React.FC<DesktopSettingsProps> = ({ config, onSave
             onChange={(e) => setForm({ ...form, launch_at_login: e.target.checked })}
             className="w-4 h-4 accent-[var(--aw-blue)]"
           />
-          开机自启（只驻留菜单栏）
+          开机自启（只驻留托盘）
         </label>
       </div>
 

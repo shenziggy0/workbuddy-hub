@@ -869,6 +869,8 @@ def validate_and_probe(
             access_token, rotated_rt = exchange_refresh_token(cred["rt"], cli)
             if rotated_rt:
                 cred["rt"] = rotated_rt
+            # 仅供调用方写回本机客户端；入库前必须弹出，不能加密进凭证
+            cred["_access_token"] = access_token
             runtime_cred = {"access_token": access_token}
             status_data = _fetch_rt_status(cli, access_token)
             resource_metrics = _fetch_resource_metrics(cli, "rt", runtime_cred, RT_BILLING_DOMAIN, tz=tz)

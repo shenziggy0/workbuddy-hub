@@ -139,18 +139,20 @@ fn merge(existing: Option<Value>, bundle: &AuthBundle, target: Target) -> Result
     Ok(Value::Object(info))
 }
 
-/// 先写同目录临时文件再 rename，保证客户端不会读到半个文件；权限固定 0600。
+/// 先写同目录临时文件再 rename，保证客户端不会读到半个文件；Unix 权限固定 0600。
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
-
     let dir = path.parent().ok_or("目标路径无效")?;
     fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
     let tmp = with_suffix(path, &format!(".{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
-    let result = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = opts
         .open(&tmp)
         .and_then(|mut file| {
             file.write_all(content)?;
@@ -162,6 +164,47 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
         return Err(format!("写入文件失败：{e}"));
     }
     Ok(())
+}
+
+/// 导入刷新 RT 后，把新令牌写回本机客户端，避免看板与客户端各持一份。
+pub fn write_tokens(path: &Path, access_token: &str, refresh_token: &str) -> Result<(), String> {
+    if access_token.is_empty() || refresh_token.is_empty() {
+        return Err("缺少有效令牌，已取消写回".to_string());
+    }
+    let mut info = load(path)?.ok_or("本机客户端尚未登录，无法写回令牌")?;
+    let auth = info
+        .get_mut("auth")
+        .and_then(Value::as_object_mut)
+        .ok_or("本机客户端登录态格式暂不兼容")?;
+    auth.insert("accessToken".into(), Value::String(access_token.to_owned()));
+    auth.insert("refreshToken".into(), Value::String(refresh_token.to_owned()));
+    let content = serde_json::to_vec(&info).map_err(|e| format!("序列化登录态失败：{e}"))?;
+    write_atomic(path, &content)
+}
+
+pub fn tokens_encrypted(path: &Path) -> bool {
+    let Ok(Some(info)) = load(path) else {
+        return false;
+    };
+    info["auth"]["refreshToken"].is_object() && info["auth"]["accessToken"].is_object()
+}
+
+/// WorkBuddy 重新打开后会把明文令牌加密写回；等到加密完成或超时。
+pub fn wait_until_encrypted(path: &Path, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if tokens_encrypted(path) {
+            return true;
+        }
+        if std::time::Instant::now() > deadline {
+            return tokens_encrypted(path);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+pub fn current_uid(path: &Path) -> Option<String> {
+    summarize(path).uid
 }
 
 fn clear_logged_out_marker(path: &Path) -> Result<(), String> {
@@ -193,6 +236,14 @@ pub fn switch_account(path: &Path, bundle: &AuthBundle, target: Target) -> Resul
     };
     write_atomic(path, &content)?;
     clear_logged_out_marker(path)?;
+    let expected = bundle
+        .account
+        .as_ref()
+        .and_then(|a| a.get("uid"))
+        .and_then(text);
+    if current_uid(path) != expected {
+        return Err("写入后登录账号与目标不一致，请重试".to_string());
+    }
     Ok(backup)
 }
 
@@ -208,6 +259,7 @@ pub fn rollback(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn bundle(uid: &str) -> AuthBundle {
@@ -226,6 +278,7 @@ mod tests {
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
@@ -241,6 +294,7 @@ mod tests {
         })
         .to_string();
         fs::write(&path, &original).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         fs::write(dir.path().join("wb.info.logged-out"), "x").unwrap();
 
@@ -252,6 +306,7 @@ mod tests {
         assert_eq!(info["accounts"][0]["uid"], "new");
         assert_eq!(info["allAccounts"][0]["uid"], "new");
         assert_eq!(info["extra"]["keep"], true);
+        #[cfg(unix)]
         assert_eq!((mode(&path), mode(&backup)), (0o600, 0o600));
         assert_eq!(fs::read_to_string(&backup).unwrap(), original);
         // 不残留临时文件与登出标记
@@ -259,6 +314,7 @@ mod tests {
 
         rollback(&path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        #[cfg(unix)]
         assert_eq!(mode(&path), 0o600);
         assert!(!has_backup(&path));
         assert!(rollback(&path).is_err());
@@ -269,8 +325,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/cb.info");
         assert!(switch_account(&path, &bundle("a"), Target::Codebuddy).unwrap().is_none());
+        #[cfg(unix)]
         assert_eq!(mode(&path), 0o600);
         assert!(read(&path).get("allAccounts").is_none());
+    }
+
+    #[test]
+    fn write_tokens_updates_existing_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cb.info");
+        switch_account(&path, &bundle("u1"), Target::Codebuddy).unwrap();
+        write_tokens(&path, "at-new", "rt-new").unwrap();
+        let info = read(&path);
+        assert_eq!(info["auth"]["accessToken"], "at-new");
+        assert_eq!(info["auth"]["refreshToken"], "rt-new");
+        assert_eq!(info["account"]["uid"], "u1");
+        assert!(!tokens_encrypted(&path));
+    }
+
+    #[test]
+    fn wait_until_encrypted_observes_client_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wb.info");
+        switch_account(&path, &bundle("u1"), Target::Workbuddy).unwrap();
+        let rewrite = path.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let envelope = json!({"$wbEncrypted": 1, "envelope": "x"});
+            let info = json!({"auth": {"accessToken": envelope, "refreshToken": envelope}, "account": {"uid": "u1"}});
+            fs::write(&rewrite, info.to_string()).unwrap();
+        });
+        assert!(wait_until_encrypted(&path, std::time::Duration::from_secs(2)));
     }
 
     #[test]
